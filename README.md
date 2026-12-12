@@ -93,3 +93,15 @@ python scripts/evaluate_models.py --input data/raw/online_retail_II.xlsx
 | **B** | `ma4` | 0.764 | -0.096 | 0.987 | -0.096 | 918 |
 | **C** | `ma4` | 0.955 | -0.066 | 1.220 | -0.066 | 1,447 |
 | **C** | `lgb_tweedie` | 1.243 | +0.533 | 1.574 | +0.533 | 1,447 |
+
+## Metric Definitions & Week 2 Pass Criteria (Committed Before Week 2 Runs)
+
+- **1w vs. 4w Evaluation Metrics:**
+  - `wape_1w`: Weekly WAPE across all individual weeks in the forecast horizon (`sum(|forecast - actual|) / sum(actual)`).
+  - `wape_4w`: Cumulative 4-week lead-time WAPE (`sum(|sum_4w(forecast) - sum_4w(actual)|) / sum(actual)`), allowing intra-window weekly timing noise to cancel.
+  - `bias_1w` and `bias_4w`: Signed relative error (`sum(forecast - actual) / sum(actual)`). Because summation is linear, `bias_1w` and `bias_4w` are mathematically identical across complete 4-week windows.
+- **Multi-Horizon Coverage (Lead Time 1?6w + 1w Review = 1?7w):**
+  - Complete rolling origins (step 4 from `t=52` on the 104-week matrix ending `2011-11-28`): **13 origins** for horizons `1w?4w` (last origin `2011-11-07`) and **12 origins** for horizons `5w?7w` (last origin `2011-10-10`). Any incomplete window past `2011-12-04` is dropped, never zero-padded.
+- **Week 2 Safety Stock Pass Mark:**
+  - Quantiles are calibrated strictly on backtest residuals (`actual - forecast`) whose target windows closed on or before the decision origin (avoiding double-counting bias).
+  - For a **95% target cycle service level** on origin-time **Tier A** SKUs, achieved empirical coverage across held-out complete windows must fall within **93.0%?97.0%**.

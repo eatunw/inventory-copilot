@@ -69,3 +69,99 @@ def make_synthetic_retail(
 
     out = pd.concat([df, cancels, fees, dupes, zero_price], ignore_index=True)
     return out.sort_values("InvoiceDate", kind="stable").reset_index(drop=True)
+
+
+def make_synthetic_supplier_terms(
+    weekly: pd.DataFrame,
+    clean_sales_df: pd.DataFrame | None = None,
+    *,
+    seed: int = 42,
+) -> pd.DataFrame:
+    """Generate seeded synthetic supplier_terms (1-6w lead times, MOQs, unit costs).
+
+    Matches `sql/schema.sql` (`supplier_terms`) plus `is_synthetic=True` label.
+    """
+    rng = np.random.default_rng(seed)
+    skus = list(weekly.columns)
+    n_skus = len(skus)
+
+    # Median selling price per SKU if clean_sales_df is provided, else lognormal fallback
+    if clean_sales_df is not None and {"StockCode", "Price"}.issubset(clean_sales_df.columns):
+        med_price = (
+            clean_sales_df.groupby("StockCode")["Price"]
+            .median()
+            .reindex(skus)
+            .fillna(3.50)
+            .to_numpy(dtype=float)
+        )
+        unit_cost = np.round(np.maximum(med_price * rng.uniform(0.35, 0.55, size=n_skus), 0.10), 4)
+    else:
+        unit_cost = np.round(rng.lognormal(mean=0.6, sigma=0.7, size=n_skus) + 0.25, 4)
+
+    suppliers = rng.choice(
+        ["SUP-UK-NORTH", "SUP-EU-CENTRAL", "SUP-ASIA-DIRECT", "SUP-MIDLANDS", "SUP-BALTIC"],
+        size=n_skus,
+        p=[0.30, 0.25, 0.20, 0.15, 0.10],
+    )
+    # Lead times of 1 to 6 weeks expressed in days (7, 14, 21, 28, 35, 42)
+    lead_time_weeks = rng.choice([1, 2, 3, 4, 5, 6], size=n_skus, p=[0.15, 0.25, 0.25, 0.20, 0.10, 0.05])
+    lead_time_days = (lead_time_weeks * 7).astype(int)
+
+    # MOQ scaled roughly to 1-3 weeks of mean demand rounded to clean pack sizes
+    mean_weekly = weekly.mean(axis=0).to_numpy(dtype=float)
+    raw_moq = mean_weekly * rng.choice([1.0, 2.0, 3.0], size=n_skus, p=[0.5, 0.35, 0.15])
+    pack_choices = np.array([1, 6, 12, 24, 48, 100])
+    idx = np.searchsorted(pack_choices, np.ceil(raw_moq), side="left")
+    moq = pack_choices[np.clip(idx, 0, len(pack_choices) - 1)].astype(int)
+
+    return pd.DataFrame(
+        {
+            "stock_code": skus,
+            "supplier": suppliers,
+            "lead_time_days": lead_time_days,
+            "moq": moq,
+            "unit_cost": unit_cost,
+            "is_synthetic": True,
+        }
+    )
+
+
+def make_synthetic_stock_levels(
+    weekly: pd.DataFrame,
+    snapshot_week_idx: int,
+    *,
+    seed: int = 42,
+) -> pd.DataFrame:
+    """Generate seeded synthetic stock_levels snapshot at `weekly.index[snapshot_week_idx]`.
+
+    Uses strictly trailing 13-week demand before `snapshot_week_idx` (no future leakage)
+    to simulate realistic on-hand positions (ranging from stockout risk to overstocked).
+    """
+    if snapshot_week_idx < 1 or snapshot_week_idx >= len(weekly):
+        raise ValueError(f"snapshot_week_idx must be in [1, {len(weekly) - 1}], got {snapshot_week_idx}")
+
+    rng = np.random.default_rng(seed + snapshot_week_idx)
+    skus = list(weekly.columns)
+    n_skus = len(skus)
+    snapshot_date = pd.Timestamp(weekly.index[snapshot_week_idx]).date()
+
+    start = max(0, snapshot_week_idx - 13)
+    trailing_mean = weekly.iloc[start:snapshot_week_idx].mean(axis=0).to_numpy(dtype=float)
+
+    # Weeks of cover on hand: ~15% near zero (reorder trigger), ~60% normal (2-6w), ~25% heavy (6-12w)
+    regime = rng.choice([0, 1, 2], size=n_skus, p=[0.15, 0.60, 0.25])
+    woc = np.where(
+        regime == 0,
+        rng.uniform(0.0, 1.2, size=n_skus),
+        np.where(regime == 1, rng.uniform(1.5, 5.5, size=n_skus), rng.uniform(6.0, 12.0, size=n_skus)),
+    )
+    on_hand = np.rint(trailing_mean * woc).astype(int)
+
+    return pd.DataFrame(
+        {
+            "snapshot_date": snapshot_date,
+            "stock_code": skus,
+            "on_hand": np.maximum(on_hand, 0),
+            "is_synthetic": True,
+        }
+    )

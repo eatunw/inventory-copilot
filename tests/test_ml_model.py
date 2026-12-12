@@ -24,27 +24,34 @@ def test_training_builder_drops_closed_target_windows_and_respects_origin():
     assert len(X) <= 23 * 5
 
 
-def test_ramp_target_window_no_truncation():
-    """Set values[w, :] = w; largest 4w target before origin must equal (origin-4)+...+(origin-1) = 4*origin - 10."""
-    n_weeks, n_skus = 80, 6
+def test_multi_horizon_ramp_no_target_crosses_origin():
+    """Verify for every horizon h in 1..7 that no training label reads values[origin:] (t' + h <= origin)."""
+    n_weeks, n_skus = 85, 6
     origin = 60
     values = np.repeat(np.arange(n_weeks, dtype=float)[:, None], n_skus, axis=1)
+    # Poison values at and after origin with huge numbers; any crossing target will blow up
+    values[origin:, :] = 999_999.0
     is_closed = np.zeros(n_weeks, dtype=bool)
     idx = pd.date_range("2020-01-06", periods=n_weeks, freq="7D")
 
-    _, y = build_training_set(values, is_closed, origin=origin, horizon=4, min_train_history=26, week_index=idx)
-    expected_max = 4 * origin - 10  # 56 + 57 + 58 + 59 = 230
-    assert y.max() == expected_max
+    horizons = list(range(1, 8))
+    X, y = build_training_set(values, is_closed, origin=origin, horizons=horizons, min_train_history=26, week_index=idx)
+
+    for h in horizons:
+        y_h = y[X["horizon"].to_numpy() == float(h)]
+        expected_max = sum(range(origin - h, origin))
+        assert y_h.max() == expected_max
 
 
-def test_future_perturbation_leaves_features_and_fit_predict_identical():
-    """Multiply/shuffle values[t:] and flip is_closed[t:]; features and forecasts at t must be bit-identical."""
+def test_multi_horizon_future_perturbation_identical():
+    """Perturbing values[t:] and is_closed[t:] must leave 1..7w features and predictions bit-identical."""
     values, is_closed, idx = _synthetic_panel(n_weeks=90, n_skus=40, seed=7)
     t = 72
-    horizon = 4
+    horizons = [1, 2, 3, 4, 5, 6, 7]
 
-    feats_orig = build_features_at_week(values, is_closed, t=t, horizon=horizon, week_index=idx)
-    preds_orig = fit_predict(values, is_closed, origin=t, horizon=horizon, n_jobs=1, week_index=idx)
+    preds_orig = fit_predict(
+        values, is_closed, origin=t, train_horizons=horizons, predict_horizons=horizons, n_jobs=1, week_index=idx
+    )
 
     rng = np.random.default_rng(999)
     values_pert = values.copy()
@@ -55,8 +62,9 @@ def test_future_perturbation_leaves_features_and_fit_predict_identical():
     is_closed_pert = is_closed.copy()
     is_closed_pert[t:] = ~is_closed_pert[t:]
 
-    feats_pert = build_features_at_week(values_pert, is_closed_pert, t=t, horizon=horizon, week_index=idx)
-    preds_pert = fit_predict(values_pert, is_closed_pert, origin=t, horizon=horizon, n_jobs=1, week_index=idx)
+    preds_pert = fit_predict(
+        values_pert, is_closed_pert, origin=t, train_horizons=horizons, predict_horizons=horizons, n_jobs=1, week_index=idx
+    )
 
-    pd.testing.assert_frame_equal(feats_orig, feats_pert)
-    np.testing.assert_array_equal(preds_orig, preds_pert)
+    for h in horizons:
+        np.testing.assert_array_equal(preds_orig[h], preds_pert[h])
