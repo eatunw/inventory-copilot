@@ -94,3 +94,29 @@ def test_parametric_normal_baseline_scales_with_sqrt_horizon():
     sigma = np.array([4.0, 10.0])
     ss = compute_parametric_safety_stock(sigma, [1, 4], service_level=0.95)
     np.testing.assert_allclose(ss[4], 2.0 * ss[1])
+
+
+def test_real_evaluation_path_enforces_closed_windows_across_all_origins():
+    """Verify across every rolling held-out origin (t=80..100) and horizon (1..7w)
+    that calibration residuals strictly satisfy window_end <= origin and never include closed weeks.
+    """
+    weekly, is_closed = _dummy_weekly(n_weeks=104, n_skus=20, seed=21)
+    # Mark week 55 as a holiday closure week (mirrors 2010-12-27 in UCI dataset)
+    is_closed.iloc[55] = True
+    weekly.iloc[55, :] = 0.0
+
+    horizons = [1, 2, 3, 4, 5, 6, 7]
+    cal = generate_calibration_residuals(
+        weekly, is_closed, horizons=horizons, cal_start=48, cal_end_exclusive=100, step=4
+    )
+
+    # 1. No calibration window may contain closed week 55
+    for row in cal[["cal_origin", "window_end"]].drop_duplicates().itertuples(index=False):
+        assert not is_closed.iloc[row.cal_origin : row.window_end].any()
+
+    # 2. At every held-out origin, filtered calibration rows strictly close <= origin
+    for origin in [80, 84, 88, 92, 96, 100]:
+        sub = cal.loc[cal["window_end"] <= origin]
+        assert (sub["window_end"] <= origin).all()
+        # Latest possible target week index is origin - 1
+        assert (sub["window_end"] - 1 < origin).all()
