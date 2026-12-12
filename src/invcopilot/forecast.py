@@ -1,8 +1,4 @@
-﻿"""Baseline forecasters.
-
-Every forecaster has the same signature, `fn(history, horizon) -> np.ndarray`, where
-`history` is a 1-D array of weekly units (oldest first; closed weeks may be NaN).
-"""
+﻿"""Baseline forecasters."""
 from __future__ import annotations
 
 from functools import partial
@@ -36,8 +32,31 @@ def seasonal_naive(history: np.ndarray, horizon: int, season: int = 52) -> np.nd
     return np.clip(raw_slice, 0.0, None)
 
 
+def seasonal_scaled(history: np.ndarray, horizon: int, season: int = 52, ratio_window: int = 13) -> np.ndarray:
+    """Scale last year's weeks by the recent 13-week YoY demand ratio (handles SKU decay/growth)."""
+    h = np.asarray(history, dtype=float)
+    base = seasonal_naive(h, horizon, season=season)
+    if len(h) < season + ratio_window:
+        return base
+
+    recent_open = h[-ratio_window:][~np.isnan(h[-ratio_window:])]
+    ly_slice = h[-season - ratio_window : -season]
+    ly_open = ly_slice[~np.isnan(ly_slice)]
+
+    if len(recent_open) == 0 or len(ly_open) == 0:
+        return base
+
+    ly_mean = float(ly_open.mean())
+    if ly_mean <= 0:
+        return base
+
+    scale = float(np.clip(recent_open.mean() / ly_mean, 0.1, 5.0))
+    return np.clip(base * scale, 0.0, None)
+
+
 BASELINES: dict[str, Forecaster] = {
     "ma4": partial(moving_average, window=4),
     "ma13": partial(moving_average, window=13),
     "seasonal_naive": partial(seasonal_naive, season=52),
+    "seasonal_scaled": partial(seasonal_scaled, season=52, ratio_window=13),
 }

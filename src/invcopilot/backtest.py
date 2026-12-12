@@ -1,5 +1,7 @@
-﻿"""Rolling-origin backtest with closure-week handling and 1-week + 4-week-total WAPE."""
+﻿"""Rolling-origin backtest with closure-week handling, global ML models, and 1w + 4w WAPE."""
 from __future__ import annotations
+
+from typing import Callable
 
 import numpy as np
 import pandas as pd
@@ -8,17 +10,21 @@ from .features import detect_closed_weeks
 from .forecast import Forecaster
 from .metrics import bias, wape
 
+GlobalForecaster = Callable[..., np.ndarray | tuple[np.ndarray, int]]
+
 
 def rolling_backtest(
     weekly: pd.DataFrame,
     methods: dict[str, Forecaster],
     *,
+    global_methods: dict[str, GlobalForecaster] | None = None,
     horizon: int = 4,
     n_origins: int = 8,
     origin_step: int = 2,
     min_history: int = 52,
     min_history_units: float = 50.0,
     is_closed: pd.Series | None = None,
+    train_row_log: dict[tuple[pd.Timestamp, str], int] | None = None,
 ) -> pd.DataFrame:
     """Return a long table: origin_week, sku, method, step, actual, forecast, is_closed."""
     if is_closed is None:
@@ -46,6 +52,27 @@ def rolling_backtest(
     rows = []
     for t in origins:
         origin_week = weekly.index[t]
+
+        # Run global ML forecasters once per origin across all SKUs
+        global_preds_by_method: dict[str, np.ndarray] = {}
+        if global_methods:
+            for gname, gfn in global_methods.items():
+                out = gfn(
+                    values,
+                    closed_arr,
+                    t,
+                    horizon,
+                    week_index=weekly.index,
+                    return_train_rows=True,
+                )
+                if isinstance(out, tuple):
+                    preds_4w, n_tr = out
+                    if train_row_log is not None:
+                        train_row_log[(origin_week, gname)] = n_tr
+                else:
+                    preds_4w = out
+                global_preds_by_method[gname] = np.asarray(preds_4w, dtype=float)
+
         for j in range(n_skus):
             if first_idx[j] > t - min_history:
                 continue
@@ -53,6 +80,7 @@ def rolling_backtest(
                 continue
             history = values_for_history[:t, j]
             actual = values[t : t + horizon, j]
+
             for name, fn in methods.items():
                 forecast = np.asarray(fn(history, horizon), dtype=float)
                 for step in range(horizon):
@@ -64,6 +92,21 @@ def rolling_backtest(
                             step + 1,
                             actual[step],
                             forecast[step],
+                            bool(closed_arr[t + step]),
+                        )
+                    )
+
+            for gname, preds_4w in global_preds_by_method.items():
+                weekly_equiv = preds_4w[j] / horizon
+                for step in range(horizon):
+                    rows.append(
+                        (
+                            origin_week,
+                            skus[j],
+                            gname,
+                            step + 1,
+                            actual[step],
+                            weekly_equiv,
                             bool(closed_arr[t + step]),
                         )
                     )
@@ -86,7 +129,6 @@ def summarize(results: pd.DataFrame, tiers: pd.Series | None = None) -> dict[str
             }
         )
 
-    # Aggregate to multi-week (e.g. 4-week) lead-time totals per (origin_week, sku, method)
     totals_4w = (
         scored.groupby(["origin_week", "sku", "method"], as_index=False)[["actual", "forecast"]]
         .sum()
