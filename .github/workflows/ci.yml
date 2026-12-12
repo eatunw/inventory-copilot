@@ -1,4 +1,4 @@
-name: tests
+﻿name: tests
 
 on:
   push:
@@ -12,5 +12,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      - name: Install OpenMP runtime for LightGBM
+        run: sudo apt-get update && sudo apt-get install -y libgomp1
       - run: pip install -e ".[dev]"
       - run: pytest -q
