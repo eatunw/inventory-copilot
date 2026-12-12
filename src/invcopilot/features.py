@@ -1,4 +1,4 @@
-﻿"""Turn clean transaction lines into a weekly demand matrix, closure flags, and SKU summaries."""
+"""Turn clean transaction lines into a weekly demand matrix, closure flags, and SKU summaries."""
 from __future__ import annotations
 
 import pandas as pd

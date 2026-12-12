@@ -1,4 +1,4 @@
-﻿"""Baseline forecasters."""
+"""Baseline forecasters."""
 from __future__ import annotations
 
 from functools import partial

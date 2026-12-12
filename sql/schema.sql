@@ -1,4 +1,4 @@
-﻿-- Inventory Copilot schema (Postgres / Supabase).
+-- Inventory Copilot schema (Postgres / Supabase).
 -- Day 2 task: run this in the Supabase SQL editor, then write scripts/load_to_postgres.py.
 
 CREATE TABLE IF NOT EXISTS sales_clean (

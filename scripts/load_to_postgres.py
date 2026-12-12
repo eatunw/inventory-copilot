@@ -1,4 +1,4 @@
-﻿"""Idempotently load validated sales and weekly demand into Postgres (Supabase)."""
+"""Idempotently load validated sales and weekly demand into Postgres (Supabase)."""
 from __future__ import annotations
 
 import argparse

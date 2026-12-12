@@ -1,4 +1,4 @@
-﻿"""Ingest validation and cleaning.
+"""Ingest validation and cleaning.
 
 Rule of thumb: a bad file must fail loudly, not quietly produce wrong reorder advice.
 Blocking problems raise DataValidationError. Everything dropped during cleaning is counted

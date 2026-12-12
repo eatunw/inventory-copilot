@@ -1,4 +1,4 @@
-﻿"""Global LightGBM demand forecaster predicting 4-week lead-time totals."""
+"""Global LightGBM demand forecaster predicting 4-week lead-time totals."""
 from __future__ import annotations
 
 import lightgbm as lgb
@@ -100,13 +100,12 @@ def build_features_at_week(
     first_any_idx = np.where(has_any_hist, (hist > 0).argmax(axis=0), t)
     weeks_since_first_sale = np.where(has_any_hist, (t - first_any_idx).astype(float), np.nan)
 
-    # Weeks elapsed since most recent non-zero sale strictly before t (0 if sold in t-1)
-    rev_pos = (hist[::-1] > 0)
+    rev_pos = hist[::-1] > 0
     steps_back = np.argmax(rev_pos, axis=0)
     weeks_since_last_sale = np.where(has_any_hist, steps_back.astype(float), np.nan)
 
-    # Flag SKUs active in week 0 whose true launch age is left-censored
-    is_left_censored = (hist[0] > 0).astype(float) if t > 0 else np.zeros(n_skus)
+    # Flag SKUs whose first observed sale occurred within the first 13 weeks (left-censored age)
+    is_left_censored = (has_any_hist & (first_any_idx < 13)).astype(float)
 
     return pd.DataFrame(
         {
@@ -136,11 +135,7 @@ def build_training_set(
     min_train_history: int = 26,
     week_index: pd.DatetimeIndex | None = None,
 ) -> tuple[pd.DataFrame, np.ndarray]:
-    """Assemble strictly leak-free training rows (X, y) for forecast origin `origin`.
-
-    Enforces `t_prime + horizon <= origin` so no target window overlaps `origin` or future weeks.
-    Drops training windows containing any closed week and SKUs without sales prior to `t_prime`.
-    """
+    """Assemble strictly leak-free training rows (X, y) for forecast origin `origin`."""
     closed_arr = np.asarray(is_closed, dtype=bool)
     max_t_prime = origin - horizon  # guarantees t' + horizon <= origin
 
@@ -148,11 +143,9 @@ def build_training_set(
     y_parts: list[np.ndarray] = []
 
     for t_prime in range(min_train_history, max_t_prime + 1):
-        # Skip training rows whose target window contains a holiday closure week
         if closed_arr[t_prime : t_prime + horizon].any():
             continue
 
-        # Only include SKUs that have launched (sold > 0) before t_prime
         launched_mask = (values[:t_prime] > 0).any(axis=0)
         if not launched_mask.any():
             continue
@@ -172,9 +165,7 @@ def build_training_set(
     if not X_parts:
         return pd.DataFrame(columns=FEATURE_COLS), np.empty(0, dtype=float)
 
-    X = pd.concat(X_parts, ignore_index=True)
-    y = np.concatenate(y_parts)
-    return X, y
+    return pd.concat(X_parts, ignore_index=True), np.concatenate(y_parts)
 
 
 def fit_predict(
@@ -186,13 +177,15 @@ def fit_predict(
     objective: str = "regression_l1",
     tweedie_variance_power: float = 1.3,
     min_train_history: int = 26,
+    feature_cols: list[str] | None = None,
+    n_jobs: int = -1,
     week_index: pd.DatetimeIndex | None = None,
     return_train_rows: bool = False,
-) -> np.ndarray | tuple[np.ndarray, int]:
-    """Train a global LightGBM model strictly on history <= `origin` and predict next `horizon`-week totals."""
+    return_importances: bool = False,
+) -> np.ndarray | tuple:
+    """Train LightGBM strictly on history <= `origin` and predict next `horizon`-week totals."""
+    cols = feature_cols if feature_cols is not None else FEATURE_COLS
     closed_arr = np.asarray(is_closed, dtype=bool)
-
-    # Slice strictly up to `origin` so future data is physically unreachable during training/inference
     hist_values = np.asarray(values[:origin], dtype=float)
     hist_closed = closed_arr[:origin]
     hist_index = week_index[:origin] if week_index is not None else None
@@ -217,6 +210,8 @@ def fit_predict(
 
     if n_train_rows == 0:
         preds = np.zeros(values.shape[1], dtype=float)
+        if return_importances:
+            return preds, 0, pd.Series(0.0, index=cols)
         return (preds, 0) if return_train_rows else preds
 
     params: dict = {
@@ -226,15 +221,20 @@ def fit_predict(
         "num_leaves": 31,
         "min_child_samples": 50,
         "subsample_for_bin": 50000,
+        "deterministic": True,
+        "force_row_wise": True,
         "random_state": 42,
-        "n_jobs": -1,
+        "n_jobs": n_jobs,
         "verbose": -1,
     }
     if objective == "tweedie":
         params["tweedie_variance_power"] = tweedie_variance_power
 
     model = lgb.LGBMRegressor(**params)
-    model.fit(X_train[FEATURE_COLS], y_train)
+    model.fit(X_train[cols], y_train)
 
-    preds = np.clip(model.predict(X_pred[FEATURE_COLS]), 0.0, None)
+    preds = np.clip(model.predict(X_pred[cols]), 0.0, None)
+    if return_importances:
+        imp = pd.Series(model.booster_.feature_importance(importance_type="gain"), index=cols)
+        return preds, n_train_rows, imp
     return (preds, n_train_rows) if return_train_rows else preds

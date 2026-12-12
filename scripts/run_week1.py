@@ -1,4 +1,4 @@
-﻿"""Week 1 pipeline: load -> validate and clean -> weekly demand -> baseline backtest."""
+"""Week 1 pipeline: load -> validate and clean -> weekly demand -> baseline backtest."""
 from __future__ import annotations
 
 import argparse

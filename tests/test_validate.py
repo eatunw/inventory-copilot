@@ -1,4 +1,4 @@
-﻿import pandas as pd
+import pandas as pd
 import pytest
 
 from invcopilot.validate import DataValidationError, clean_sales

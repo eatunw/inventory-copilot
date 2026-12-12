@@ -1,4 +1,4 @@
-﻿"""Rolling-origin backtest with closure-week handling, global ML models, and 1w + 4w WAPE."""
+"""Rolling-origin backtest with closure-week handling, global ML models, and 1w + 4w WAPE."""
 from __future__ import annotations
 
 from typing import Callable
