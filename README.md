@@ -106,3 +106,12 @@ python scripts/evaluate_models.py --input data/raw/online_retail_II.xlsx
   - Quantiles are calibrated strictly on backtest residuals (`actual - forecast`) whose target windows closed on or before the decision origin (avoiding double-counting bias).
   - For a **95% target cycle service level** on origin-time **Tier A** SKUs, achieved empirical coverage must fall within **93.0%?97.0% at each individual horizon (`1w` through `7w`)**, not only pooled.
   - Lead times in days convert to protection weeks via `ceil(lead_time_days / 7) + review_weeks` (e.g., 10 lead days + 1 review week = `2 + 1 = 3` protection weeks).
+
+## Week 2 Results: Safety Stock Audit & Draft Purchase Orders
+
+- **Safety Stock Policy (`empirical_scaled` Default):** Calibrate quantiles of trailing-13w-mean-scaled residuals (`(actual - forecast) / trailing_mean_13`) by ABC tier and protection horizon (`ceil(lead_time_days / 7) + review_weeks`), floored at `0`, using strictly closed calibration windows (`window_end <= decision_origin`, where `window_end = t_cal + h` is exclusive). Volatility-bucketed quantiles were tested diagnostically but not made default (overall Tier A coverage stayed flat at `91.7%` vs. `91.8%` while raising average stock ~10%).
+- **Held-Out Service-Level Audit (Origins 7?12, Tier A, 95% Target, Pass = 93.0%?97.0% Each Horizon):**
+  - **1w:** **93.3%** coverage (`2.04w` avg SS) ? **PASS**
+  - **2w?7w:** **90.1%?92.6%** coverage (`3.57w` to `10.74w` avg SS) ? **FAIL** (undercoverage during summer-to-autumn demand ramp). Draft PO lines with `protection_weeks > 1` carry an explicit `UNVERIFIED_ABOVE_1W` warning.
+- **Equal-Average-Stock Benchmark (Client Pitch):** At identical average safety stock (`6.33w` pooled across `1w?7w`), empirical scaled quantiles deliver **+1.3 percentage points** higher coverage than the textbook parametric normal formula (`91.8%` vs. `90.5%`) on this retail dataset.
+- **Human-in-the-Loop PO Governance (`reorder.py`):** All generated purchase orders are marked `DRAFT_REQUIRES_HUMAN_APPROVAL`, round positive order quantities up to supplier `moq`, label Tier B orders `LOW_CONFIDENCE_MA4`, and manage Tier C via a deterministic min/max rule.
