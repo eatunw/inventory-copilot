@@ -78,32 +78,57 @@ def test_short_history_raises():
         clean_sales(df)
 
 
-def test_matched_cancellations_are_netted_and_unmatched_reported():
+def test_cancellation_lag_cap_nets_within_window_and_keeps_late_returns():
     df = pd.DataFrame(
         {
-            "Invoice": ["099", "100", "C101", "C102", "103"],
-            "StockCode": ["10001", "23166", "23166", "23166", "10001"],
-            "Quantity": [5, 74215, -74215, -50, 10],
+            "Invoice": ["099", "100", "C101", "200", "C201", "300"],
+            "StockCode": ["10001", "23166", "23166", "10002", "10002", "10001"],
+            "Quantity": [5, 74215, -74215, 20, -20, 1],
             "InvoiceDate": pd.to_datetime(
                 [
                     "2024-01-01 09:00",
                     "2024-01-18 10:01",
-                    "2024-01-18 10:17",
-                    "2024-02-01 00:00",
-                    "2024-08-01 00:00",
+                    "2024-01-18 10:17",  # 16 mins later -> netted
+                    "2024-01-20 10:00",
+                    "2024-08-01 10:00", "2024-08-05 10:00",
                 ]
             ),
-            "Price": [2.0, 1.04, 1.04, 1.04, 2.0],
-            "CustomerID": [11111.0, 12346.0, 12346.0, 99999.0, 11111.0],
+            "Price": [2.0, 1.04, 1.04, 3.0, 3.0, 2.0],
+            "CustomerID": [11111.0, 12346.0, 12346.0, 22222.0, 22222.0, 11111.0],
         }
     )
-    clean, report = clean_sales(df)
-    assert list(clean["Invoice"]) == ["099", "103"]
-    assert clean["CustomerID"].iloc[0] == "11111"
+    clean, report = clean_sales(df, max_cancel_lag_days=30)
+    assert list(clean["Invoice"]) == ["099", "200", "300"]
     assert report["matched_cancellations"] == 1
     assert report["matched_cancellation_units"] == 74215
     assert report["unmatched_cancellations"] == 1
-    assert report["unmatched_cancellation_units"] == 50
+    assert report["unmatched_cancellation_units"] == 20
+
+
+def test_unmatched_cancellations_reported():
+    df = _base().assign(CustomerID=[11111.0, 11111.0, 11111.0])
+    cancel = pd.DataFrame(
+        {
+            "Invoice": ["C55"],
+            "StockCode": ["10001"],
+            "Quantity": [-99],
+            "InvoiceDate": pd.to_datetime(["2024-03-01"]),
+            "Price": [1.0],
+            "CustomerID": [99999.0],
+        }
+    )
+    _, report = clean_sales(pd.concat([df, cancel], ignore_index=True))
+    assert report["matched_cancellations"] == 0
+    assert report["unmatched_cancellations"] == 1
+    assert report["unmatched_cancellation_units"] == 99
+
+
+def test_customer_id_float_formatted_to_clean_string():
+    df = _base().assign(CustomerID=[13085.0, None, 12346.0])
+    clean, _ = clean_sales(df)
+    assert clean["CustomerID"].iloc[0] == "13085"
+    assert pd.isna(clean["CustomerID"].iloc[1])
+    assert clean["CustomerID"].iloc[2] == "12346"
 
 
 def test_outliers_are_flagged_and_reported_not_dropped():

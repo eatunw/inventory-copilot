@@ -1,19 +1,12 @@
-"""Week 1 pipeline: load -> validate and clean -> weekly demand -> baseline backtest.
-
-Usage:
-    python scripts/run_week1.py --input data/raw/online_retail_II.xlsx
-    python scripts/run_week1.py --synthetic          # no real data needed
-"""
+﻿"""Week 1 pipeline: load -> validate and clean -> weekly demand -> baseline backtest."""
 from __future__ import annotations
 
 import argparse
 import json
 from pathlib import Path
 
-import pandas as pd
-
 from invcopilot.backtest import rolling_backtest, summarize
-from invcopilot.features import sku_summary, weekly_demand
+from invcopilot.features import detect_closed_weeks, sku_summary, weekly_demand
 from invcopilot.forecast import BASELINES
 from invcopilot.ingest import load_raw
 from invcopilot.synthetic import make_synthetic_retail
@@ -41,12 +34,17 @@ def main() -> int:
         print(f"VALIDATION FAILED: {exc}")
         return 1
 
+    weekly = weekly_demand(clean)
+    closed = detect_closed_weeks(weekly)
+    closed_dates = [str(d.date()) for d in weekly.index[closed]]
+    report["closed_weeks"] = closed_dates
+    report["units_final_weekly"] = int(weekly.sum().sum())
+
     print("\nValidation report")
     print(json.dumps(report, indent=2))
 
-    weekly = weekly_demand(clean)
-    summary = sku_summary(weekly)
-    print(f"\nWeekly demand matrix: {weekly.shape[0]} weeks x {weekly.shape[1]} SKUs")
+    summary = sku_summary(weekly, is_closed=closed)
+    print(f"\nWeekly demand matrix: {weekly.shape[0]} weeks x {weekly.shape[1]} SKUs (closed weeks: {closed_dates})")
     print(summary["tier"].value_counts().rename("skus_per_tier").to_string())
 
     results = rolling_backtest(
@@ -56,6 +54,7 @@ def main() -> int:
         n_origins=args.n_origins,
         origin_step=args.origin_step,
         min_history=args.min_history,
+        is_closed=closed,
     )
     tables = summarize(results, tiers=summary["tier"])
 
@@ -66,10 +65,15 @@ def main() -> int:
     for name, table in tables.items():
         table.to_csv(args.out / f"wape_{name}.csv")
 
-    fmt = {"wape": "{:.3f}".format, "bias": "{:+.3f}".format}
-    print("\nOverall backtest (lower WAPE is better; bias > 0 means over-forecast)")
+    fmt = {
+        "wape": "{:.3f}".format,
+        "bias": "{:+.3f}".format,
+        "wape_4w": "{:.3f}".format,
+        "bias_4w": "{:+.3f}".format,
+    }
+    print("\nOverall backtest (per-week vs 4-week total)")
     print(tables["overall"].to_string(formatters=fmt))
-    print("\nBy ABC tier")
+    print("\nBy ABC tier (per-week vs 4-week total)")
     print(tables["by_tier"].to_string(formatters=fmt))
     print(f"\nWrote CSVs to {args.out}/")
     return 0

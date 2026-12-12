@@ -12,18 +12,15 @@ import pandas as pd
 
 REQUIRED_COLUMNS = ["Invoice", "StockCode", "Quantity", "InvoiceDate", "Price"]
 
-# Older versions of the UCI file and some exports use different column names.
 COLUMN_ALIASES = {
     "InvoiceNo": "Invoice",
     "UnitPrice": "Price",
     "Customer ID": "CustomerID",
 }
 
-# Real products start with a 5 digit code (for example 85123A). Codes such as POST, M,
-# BANK CHARGES, DOT and gift vouchers are fees or adjustments, not stock.
 PRODUCT_CODE_PATTERN = r"^\d{5}"
-
 DEFAULT_OUTLIER_THRESHOLD = 10_000
+DEFAULT_MAX_CANCEL_LAG_DAYS = 30
 
 
 class DataValidationError(ValueError):
@@ -50,11 +47,12 @@ def _net_cancellations(
     sales_df: pd.DataFrame,
     cancels_df: pd.DataFrame,
     report: dict,
+    max_lag_days: int | None = DEFAULT_MAX_CANCEL_LAG_DAYS,
 ) -> pd.DataFrame:
-    """Match cancellations to prior positive orders on (StockCode, CustomerID, abs(Quantity)).
-
-    Matched pairs are removed from sales_df. Unmatched cancellations are counted and reported.
+    """Match cancellations to prior positive orders on (StockCode, CustomerID, abs(Quantity))
+    within `max_lag_days`. Matched pairs are removed; late/unmatched cancellations are reported.
     """
+    report["max_cancel_lag_days"] = max_lag_days
     if cancels_df.empty or "CustomerID" not in sales_df.columns:
         report["matched_cancellations"] = 0
         report["matched_cancellation_units"] = 0
@@ -62,7 +60,6 @@ def _net_cancellations(
         report["unmatched_cancellation_units"] = int(cancels_df["Quantity"].abs().sum()) if not cancels_df.empty else 0
         return sales_df
 
-    # Index positive orders by (StockCode, CustomerID, Quantity) sorted chronologically
     sales_sorted = sales_df.sort_values("InvoiceDate")
     order_buckets: dict[tuple[str, str, int], deque[tuple[int, pd.Timestamp]]] = defaultdict(deque)
 
@@ -78,6 +75,7 @@ def _net_cancellations(
     matched_units = 0
     unmatched_count = 0
     unmatched_units = 0
+    max_delta = pd.Timedelta(days=max_lag_days) if max_lag_days is not None else None
 
     cancels_sorted = cancels_df.sort_values("InvoiceDate")
     for _, crow in cancels_sorted.iterrows():
@@ -90,7 +88,12 @@ def _net_cancellations(
 
         key = (crow["StockCode"], str(cust), qty)
         bucket = order_buckets.get(key)
-        # Earliest unmatched original order occurring at or before the cancellation
+
+        # Discard orders older than the allowed cancellation lag window
+        if bucket and max_delta is not None:
+            while bucket and (crow["InvoiceDate"] - bucket[0][1]) > max_delta:
+                bucket.popleft()
+
         if bucket and bucket[0][1] <= crow["InvoiceDate"]:
             orig_idx, _ = bucket.popleft()
             matched_order_indices.add(orig_idx)
@@ -116,13 +119,9 @@ def clean_sales(
     max_bad_date_frac: float = 0.01,
     min_weeks: int = 26,
     outlier_threshold: int = DEFAULT_OUTLIER_THRESHOLD,
+    max_cancel_lag_days: int | None = DEFAULT_MAX_CANCEL_LAG_DAYS,
 ) -> tuple[pd.DataFrame, dict]:
-    """Validate and clean raw transaction lines.
-
-    Returns (clean_dataframe, report). Raises DataValidationError on blocking problems:
-    missing columns, too many unparseable dates, nothing left after cleaning, or a date
-    range shorter than `min_weeks`.
-    """
+    """Validate and clean raw transaction lines."""
     df = standardise_columns(raw)
 
     missing = [c for c in REQUIRED_COLUMNS if c not in df.columns]
@@ -154,7 +153,6 @@ def clean_sales(
         df[col] = pd.to_numeric(df[col], errors="coerce")
     df = _drop(df, df[["Quantity", "Price"]].isna().any(axis=1), "bad_numbers", report)
 
-    # Separate cancellations before positive-quantity filtering so we can net matched pairs
     is_cancel = df["Invoice"].str.startswith("C")
     cancels_df = df.loc[is_cancel & (df["Quantity"] < 0) & df["StockCode"].str.match(PRODUCT_CODE_PATTERN)]
     report["cancellations"] = int(is_cancel.sum())
@@ -163,10 +161,13 @@ def clean_sales(
     df = _drop(df, df["Quantity"] <= 0, "non_positive_quantity", report)
     df = _drop(df, df["Price"] <= 0, "non_positive_price", report)
     df = _drop(df, ~df["StockCode"].str.match(PRODUCT_CODE_PATTERN), "non_product_codes", report)
-    df = _drop(df, df.duplicated(), "exact_duplicates", report)
 
-    # Net cancellations against matched original orders
-    df = _net_cancellations(df, cancels_df, report)
+    report["units_before_dedup"] = int(df["Quantity"].sum())
+    df = _drop(df, df.duplicated(), "exact_duplicates", report)
+    report["units_after_dedup"] = int(df["Quantity"].sum())
+
+    df = _net_cancellations(df, cancels_df, report, max_lag_days=max_cancel_lag_days)
+    report["units_after_netting"] = int(df["Quantity"].sum())
 
     if df.empty:
         raise DataValidationError("No usable rows left after cleaning")
@@ -177,7 +178,6 @@ def clean_sales(
             f"Only {span_weeks:.0f} weeks of history after cleaning; need at least {min_weeks}"
         )
 
-    # Flag large single-line outliers without dropping them silently
     df["is_outlier"] = df["Quantity"] > outlier_threshold
     report["outlier_threshold"] = int(outlier_threshold)
     report["outlier_lines"] = int(df["is_outlier"].sum())

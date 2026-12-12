@@ -1,9 +1,9 @@
-import numpy as np
+﻿import numpy as np
 import pandas as pd
 import pytest
 
 from invcopilot.backtest import rolling_backtest, summarize
-from invcopilot.features import sku_summary, weekly_demand
+from invcopilot.features import detect_closed_weeks, sku_summary, weekly_demand
 from invcopilot.forecast import BASELINES, moving_average, seasonal_naive
 from invcopilot.metrics import bias, wape
 
@@ -11,6 +11,11 @@ from invcopilot.metrics import bias, wape
 def test_moving_average_uses_last_window():
     out = moving_average(np.array([1, 2, 3, 4, 5, 6]), horizon=3, window=4)
     assert np.allclose(out, [4.5, 4.5, 4.5])
+
+
+def test_moving_average_skips_closed_nan_weeks():
+    out = moving_average(np.array([10.0, np.nan, 20.0]), horizon=2, window=2)
+    assert np.allclose(out, [15.0, 15.0])
 
 
 def test_seasonal_naive_repeats_last_year():
@@ -48,6 +53,35 @@ def test_weekly_demand_fills_gaps_and_drops_partial_edges():
     assert weekly["10001"].tolist() == [0.0, 7.0]
 
 
+def test_detect_closed_weeks_flags_shutdown_and_excludes_from_scoring():
+    idx = pd.date_range("2020-01-06", periods=60, freq="7D")
+    weekly = pd.DataFrame({"10001": [100.0] * 60}, index=idx)
+    weekly.iloc[57] = 0.0  # simulated holiday closure week in test window
+    closed = detect_closed_weeks(weekly)
+    assert bool(closed.iloc[57]) is True
+    assert int(closed.sum()) == 1
+
+    results = rolling_backtest(
+        weekly, {"ma4": BASELINES["ma4"]}, horizon=4, n_origins=1, origin_step=1, min_history=52, min_history_units=10, is_closed=closed
+    )
+    overall = summarize(results)["overall"]
+    # Because the 0-unit closed week is excluded from scoring, ma4 on flat 100s has 0 error
+    assert overall.loc["ma4", "wape"] == pytest.approx(0.0)
+    assert overall.loc["ma4", "wape_4w"] == pytest.approx(0.0)
+
+
+def test_4week_total_wape_cancels_weekly_timing_noise():
+    # Alternating 0 and 20 weekly demand -> MA4 predicts 10/wk -> 1w WAPE=1.0, 4w total WAPE=0.0
+    idx = pd.date_range("2020-01-06", periods=60, freq="7D")
+    pattern = np.tile([0.0, 20.0], 30)
+    weekly = pd.DataFrame({"10001": pattern}, index=idx)
+    results = rolling_backtest(
+        weekly, {"ma4": BASELINES["ma4"]}, horizon=4, n_origins=1, origin_step=1, min_history=52, min_history_units=10, is_closed=pd.Series(False, index=weekly.index))
+    overall = summarize(results)["overall"]
+    assert overall.loc["ma4", "wape"] == pytest.approx(1.0)
+    assert overall.loc["ma4", "wape_4w"] == pytest.approx(0.0)
+
+
 def test_sku_summary_assigns_abc_tiers():
     weekly = pd.DataFrame({"big": [100.0] * 10, "mid": [10.0] * 10, "tiny": [1.0] * 10})
     tiers = sku_summary(weekly)["tier"]
@@ -68,8 +102,7 @@ def _periodic_weekly(n_weeks=130, n_skus=3) -> pd.DataFrame:
 def test_seasonal_naive_is_perfect_on_perfectly_seasonal_data():
     weekly = _periodic_weekly()
     results = rolling_backtest(
-        weekly, BASELINES, horizon=4, n_origins=4, origin_step=2, min_history=52, min_history_units=10
-    )
+        weekly, BASELINES, horizon=4, n_origins=4, origin_step=2, min_history=52, min_history_units=10, is_closed=pd.Series(False, index=weekly.index))
     overall = summarize(results)["overall"]
     assert overall.loc["seasonal_naive", "wape"] == pytest.approx(0.0, abs=1e-9)
     assert overall.loc["ma4", "wape"] > overall.loc["seasonal_naive", "wape"]
@@ -82,7 +115,6 @@ def test_backtest_raises_when_history_is_too_short():
 
 
 def test_backtest_never_uses_future_data():
-    """A forecaster that peeks would need values past the origin; assert it only gets history."""
     weekly = _periodic_weekly()
     seen_lengths = []
 
@@ -91,7 +123,7 @@ def test_backtest_never_uses_future_data():
         return np.zeros(horizon)
 
     rolling_backtest(
-        weekly, {"spy": spy}, horizon=4, n_origins=3, origin_step=2, min_history=52, min_history_units=10
-    )
+        weekly, {"spy": spy}, horizon=4, n_origins=3, origin_step=2, min_history=52, min_history_units=10, is_closed=pd.Series(False, index=weekly.index))
     last_origin = len(weekly) - 4
     assert max(seen_lengths) == last_origin
+
