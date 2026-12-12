@@ -1,8 +1,8 @@
 # Inventory Copilot
 
-Weekly demand forecasting, reorder logic and purchase order drafting for e-commerce and
-distribution brands. This repo is Week 1: data validation, a weekly demand table and an honest
-backtest of baseline forecasters.
+Weekly demand forecasting, reorder logic, and purchase order drafting for e-commerce and
+distribution brands. Week 1 delivers fail-loud transaction validation, a Postgres/Supabase demand
+store, leak-free rolling-origin backtesting, and a global LightGBM forecaster.
 
 ## Setup
 
@@ -16,33 +16,80 @@ pytest -q
 ## Run the pipeline
 
 ```bash
-# With the real UCI Online Retail II file
+# Week 1 validation, weekly matrix, and baseline backtest
 python scripts/run_week1.py --input data/raw/online_retail_II.xlsx
 
-# Without any data (generated demo data, always label it synthetic)
-python scripts/run_week1.py --synthetic
-```
+# Idempotent load into Postgres / Supabase
+python scripts/load_to_postgres.py --input data/raw/online_retail_II.xlsx --force
 
-Outputs go to `reports/`: the weekly demand matrix, a per-SKU summary, every backtest row and
-the WAPE tables.
+# 12-origin ML vs. baseline comparison (tunes on origins 3-6, evaluates on origins 7-12)
+python scripts/evaluate_models.py --input data/raw/online_retail_II.xlsx
+```
 
 ## What each module does
 
 | Module | Purpose |
 | --- | --- |
-| `validate.py` | Checks columns, dates and numbers; drops cancellations, fees, bad prices and duplicates; reports every drop; raises on files it cannot trust |
-| `features.py` | Weekly demand matrix with explicit zero weeks, partial edge weeks removed, ABC tiers |
-| `forecast.py` | Baseline forecasters with one shared signature `fn(history, horizon)` |
-| `backtest.py` | Rolling-origin backtest and WAPE and bias tables |
+| `validate.py` | Checks columns, dates and numbers; caps cancellation matching at 30 days (`4,440` pairs / `288,296` units); flags bulk outliers; reports full units waterfall; fails loud on untrusted files |
+| `features.py` | Weekly demand matrix (`104 x 4,700`), holiday shutdown detection (`detect_closed_weeks`), and leak-free trailing-52-week origin ABC tiering (`origin_tiers`) |
+| `forecast.py` | Baseline forecasters (`ma4`, `ma13`, `seasonal_naive`, `seasonal_scaled`) skipping closed weeks |
+| `ml_model.py` | Leak-free global LightGBM forecaster (`build_features_at_week`, `build_training_set`, `fit_predict`) predicting 4-week lead-time totals |
+| `backtest.py` | Rolling-origin backtest supporting per-SKU baselines and global ML models with 1-week and 4-week WAPE/bias |
 | `metrics.py` | WAPE and bias |
-| `synthetic.py` | Demo data in the same schema, with deliberately dirty rows |
+| `synthetic.py` | Demo data generator in the same schema with deliberate dirty rows |
 
-## Rules this repo follows
+## Rules & Policy Decisions
 
-- The forecast and reorder math is plain, tested Python. An LLM never calculates a number.
-- A model ships only if it beats the best baseline in the backtest. Otherwise the baseline ships.
-- A bad input file stops the run and says why. It never produces a quiet wrong answer.
+- **Deterministic Math:** All forecast and reorder math is plain, tested Python. An LLM never calculates a number.
+- **Fail-Loud Validation:** A bad input file stops the run and explains why before writing any rows.
+- **Production Closure Calendar:** Historical `detect_closed_weeks()` flags storewide shutdown weeks (`2009-12-28`, `2010-12-27`) via full-sample median so moving averages and training targets do not treat closed doors as zero demand. In production, the client provides their closure calendar explicitly as an input.
+- **Calendar Feature Guardrail (`week_of_year`):** Keep `week_of_year` when a client has at least 2 full years of history; for clients with fewer than 2 years of history, train without `week_of_year` so trees cannot memorize single-year noise.
+- **Model Objective Rule:** Tune LightGBM (`regression_l1` vs. `tweedie`) on origins 3?6 (where `n_train_rows >= 50k`) by 4-week WAPE, rejecting any objective with Tier A bias < `-0.10` to prevent median-collapse stockouts.
+- **Tier A Ship Rule (Evaluated on Held-Out Origins 7?12, Origin-Time Tiers):** Ship `lgb_tweedie` for Tier A only if (1) pooled 4-week WAPE beats the best baseline by >= `0.03` absolute, (2) Tier A `|bias| <= 0.10`, and (3) the 4-week WAPE win holds in >= `4` of `6` held-out origins individually.
+- **Tier B & Tier C Replenishment Policy:** Because every PO is human-approved before release:
+  - **Tier B:** Use `ma4` (`0.730` 4w WAPE, beating zero) to suggest a reorder quantity labeled **low confidence**, paired with a wider safety stock buffer.
+  - **Tier C:** `ma4` (`0.840` origin-time / `0.955` full-sample) is close to zero-forecast error; manage via a deterministic **min/max rule** rather than ML forecasting.
 
-## Results
+## Week 1 Results & Ship Decision
 
-Fill this in on Day 7 with the real-data backtest table and the decision on which forecaster ships.
+**Ship Decision:** **Ship `lgb_tweedie` for Tier A** on this dataset (beats best baseline `ma13` by `0.057` 4-week WAPE, Tier A bias = `-0.043`, wins `6/6` held-out origins from Jun to Nov 2011). Note: `roll_mean_4` and `roll_mean_13` dominate feature gain, making the shipped model a **calibrated moving average with lifecycle awareness** (`weeks_since_last_sale`, `weeks_since_first_sale`, `zero_week_share`) suited to portfolio churn (`-1.5%` storewide YoY vs. `-30.8%` on established SKUs). In client engagements, the backtest is re-run on each client's own historical data before shipping.
+
+### Held-Out Evaluation (Origins 7?12, Jun?Nov 2011): Overall
+
+| Method | 4w WAPE (Primary) | 4w Bias | 1w WAPE | 1w Bias | SKUs |
+| --- | :---: | :---: | :---: | :---: | :---: |
+| **`lgb_tweedie` (Shipped for Tier A)** | **0.509** | **-0.029** | **0.711** | **-0.029** | 3,296 |
+| `lgb_no_woy` (Ablation) | 0.504 | -0.074 | 0.701 | -0.074 | 3,296 |
+| `lgb_l1` (Rejected in tuning: bias < -0.10) | 0.487 | -0.243 | 0.657 | -0.243 | 3,296 |
+| `ma13` | 0.552 | -0.143 | 0.731 | -0.143 | 3,296 |
+| `ma4` | 0.555 | -0.089 | 0.729 | -0.089 | 3,296 |
+| `seasonal_scaled` | 0.871 | +0.287 | 1.165 | +0.287 | 3,296 |
+| `seasonal_naive` | 0.974 | +0.442 | 1.273 | +0.442 | 3,296 |
+
+### Held-Out Evaluation (Origins 7?12): By Origin-Time Trailing-52w Tier (Leak-Free)
+
+| Tier | Method | 4w WAPE | 4w Bias | 1w WAPE | 1w Bias | SKUs |
+| --- | --- | :---: | :---: | :---: | :---: | :---: |
+| **A** | **`lgb_tweedie` (Shipped)** | **0.447** | **-0.043** | **0.638** | **-0.043** | 863 |
+| **A** | `lgb_no_woy` | 0.449 | -0.091 | 0.633 | -0.091 | 863 |
+| **A** | `ma13` | 0.504 | -0.123 | 0.675 | -0.123 | 863 |
+| **A** | `ma4` | 0.510 | -0.073 | 0.675 | -0.073 | 863 |
+| **A** | `seasonal_scaled` | 0.808 | +0.323 | 1.098 | +0.323 | 863 |
+| **A** | `seasonal_naive` | 0.836 | +0.406 | 1.136 | +0.406 | 863 |
+| **B** | `lgb_tweedie` | 0.701 | -0.010 | 0.942 | -0.010 | 1,039 |
+| **B** | **`ma4` (Low-Confidence Policy)** | **0.730** | **-0.119** | **0.941** | **-0.119** | 1,039 |
+| **B** | `ma13` | 0.730 | -0.201 | 0.941 | -0.201 | 1,039 |
+| **C** | **`ma4` (Min/Max Rule Policy)** | **0.840** | **-0.274** | **1.059** | **-0.274** | 1,983 |
+| **C** | `lgb_tweedie` | 1.030 | +0.164 | 1.306 | +0.164 | 1,983 |
+
+### Held-Out Evaluation (Origins 7?12): By Full-Timeline Tier (Reference)
+
+| Tier | Method | 4w WAPE | 4w Bias | 1w WAPE | 1w Bias | SKUs |
+| --- | --- | :---: | :---: | :---: | :---: | :---: |
+| **A** | `lgb_tweedie` | 0.457 | -0.057 | 0.647 | -0.057 | 931 |
+| **A** | `ma13` | 0.512 | -0.144 | 0.682 | -0.144 | 931 |
+| **A** | `ma4` | 0.517 | -0.089 | 0.683 | -0.089 | 931 |
+| **B** | `lgb_tweedie` | 0.750 | +0.066 | 1.012 | +0.066 | 918 |
+| **B** | `ma4` | 0.764 | -0.096 | 0.987 | -0.096 | 918 |
+| **C** | `ma4` | 0.955 | -0.066 | 1.220 | -0.066 | 1,447 |
+| **C** | `lgb_tweedie` | 1.243 | +0.533 | 1.574 | +0.533 | 1,447 |

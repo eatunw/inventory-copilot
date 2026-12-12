@@ -38,23 +38,39 @@ def detect_closed_weeks(weekly: pd.DataFrame, *, threshold_frac: float = 0.05) -
     return (totals < threshold_frac * med).rename("is_closed")
 
 
-def sku_summary(weekly: pd.DataFrame, is_closed: pd.Series | None = None) -> pd.DataFrame:
-    """Per-SKU volume, intermittency (excluding closed weeks), and ABC tier."""
-    active_weekly = weekly.loc[~is_closed] if is_closed is not None else weekly
-    total = weekly.sum()
-    order = total.sort_values(ascending=False)
-    share = order / order.sum()
+def _assign_abc_tiers(totals: pd.Series) -> pd.Series:
+    """Assign A/B/C tiers using 80/15/5 cumulative share cutoffs."""
+    order = totals.sort_values(ascending=False)
+    total_sum = float(order.sum())
+    if total_sum <= 0:
+        return pd.Series("C", index=totals.index)
+    share = order / total_sum
     share_before = share.cumsum() - share
     tier = pd.Series("C", index=order.index)
     tier[share_before < 0.95] = "B"
     tier[share_before < 0.80] = "A"
+    return tier.reindex(totals.index)
+
+
+def sku_summary(weekly: pd.DataFrame, is_closed: pd.Series | None = None) -> pd.DataFrame:
+    """Per-SKU volume, intermittency (excluding closed weeks), and ABC tier."""
+    active_weekly = weekly.loc[~is_closed] if is_closed is not None else weekly
+    total = weekly.sum()
+    tier = _assign_abc_tiers(total)
 
     out = pd.DataFrame(
         {
             "total_units": total,
             "active_weeks": (active_weekly > 0).sum(),
             "zero_week_share": (active_weekly == 0).mean(),
-            "tier": tier.reindex(total.index),
+            "tier": tier,
         }
     )
     return out.sort_values("total_units", ascending=False)
+
+
+def origin_tiers(weekly: pd.DataFrame, t: int, trailing_weeks: int = 52) -> pd.Series:
+    """Assign ABC tiers at decision week `t` using only trailing `trailing_weeks` strictly before `t`."""
+    start = max(0, t - trailing_weeks)
+    hist_totals = weekly.iloc[start:t].sum()
+    return _assign_abc_tiers(hist_totals)

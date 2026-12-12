@@ -127,3 +127,20 @@ def test_backtest_never_uses_future_data():
     last_origin = len(weekly) - 4
     assert max(seen_lengths) == last_origin
 
+from invcopilot.features import origin_tiers
+
+
+def test_origin_tiers_uses_only_trailing_window_before_t():
+    idx = pd.date_range("2020-01-06", periods=60, freq="7D")
+    # SKU "old_leader" leads in weeks 0..51; "future_spike" explodes at week 52+
+    weekly = pd.DataFrame(
+        {
+            "old_leader": [100.0] * 52 + [0.0] * 8,
+            "future_spike": [1.0] * 52 + [10000.0] * 8,
+            "tiny": [0.1] * 60,
+        },
+        index=idx,
+    )
+    tiers_at_52 = origin_tiers(weekly, t=52, trailing_weeks=52)
+    assert tiers_at_52["old_leader"] == "A"
+    assert tiers_at_52["future_spike"] != "A"
