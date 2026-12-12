@@ -1,4 +1,4 @@
-import pandas as pd
+﻿import pandas as pd
 import pytest
 
 from invcopilot.validate import DataValidationError, clean_sales
@@ -76,3 +76,48 @@ def test_short_history_raises():
     df = _base().iloc[:2]
     with pytest.raises(DataValidationError, match="weeks of history"):
         clean_sales(df)
+
+
+def test_matched_cancellations_are_netted_and_unmatched_reported():
+    df = pd.DataFrame(
+        {
+            "Invoice": ["099", "100", "C101", "C102", "103"],
+            "StockCode": ["10001", "23166", "23166", "23166", "10001"],
+            "Quantity": [5, 74215, -74215, -50, 10],
+            "InvoiceDate": pd.to_datetime(
+                [
+                    "2024-01-01 09:00",
+                    "2024-01-18 10:01",
+                    "2024-01-18 10:17",
+                    "2024-02-01 00:00",
+                    "2024-08-01 00:00",
+                ]
+            ),
+            "Price": [2.0, 1.04, 1.04, 1.04, 2.0],
+            "CustomerID": [11111.0, 12346.0, 12346.0, 99999.0, 11111.0],
+        }
+    )
+    clean, report = clean_sales(df)
+    assert list(clean["Invoice"]) == ["099", "103"]
+    assert clean["CustomerID"].iloc[0] == "11111"
+    assert report["matched_cancellations"] == 1
+    assert report["matched_cancellation_units"] == 74215
+    assert report["unmatched_cancellations"] == 1
+    assert report["unmatched_cancellation_units"] == 50
+
+
+def test_outliers_are_flagged_and_reported_not_dropped():
+    df = pd.DataFrame(
+        {
+            "Invoice": ["1", "2", "3"],
+            "StockCode": ["10001", "37410", "10001"],
+            "Quantity": [5, 19152, 8],
+            "InvoiceDate": pd.to_datetime(["2024-01-01", "2024-02-15", "2024-08-01"]),
+            "Price": [1.0, 0.10, 1.0],
+        }
+    )
+    clean, report = clean_sales(df, outlier_threshold=10_000)
+    assert len(clean) == 3
+    assert report["outlier_lines"] == 1
+    assert report["outlier_units"] == 19152
+    assert list(clean["is_outlier"]) == [False, True, False]
