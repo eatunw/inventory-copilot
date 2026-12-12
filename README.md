@@ -104,4 +104,5 @@ python scripts/evaluate_models.py --input data/raw/online_retail_II.xlsx
   - Complete rolling origins (step 4 from `t=52` on the 104-week matrix ending `2011-11-28`): **13 origins** for horizons `1w?4w` (last origin `2011-11-07`) and **12 origins** for horizons `5w?7w` (last origin `2011-10-10`). Any incomplete window past `2011-12-04` is dropped, never zero-padded.
 - **Week 2 Safety Stock Pass Mark:**
   - Quantiles are calibrated strictly on backtest residuals (`actual - forecast`) whose target windows closed on or before the decision origin (avoiding double-counting bias).
-  - For a **95% target cycle service level** on origin-time **Tier A** SKUs, achieved empirical coverage across held-out complete windows must fall within **93.0%?97.0%**.
+  - For a **95% target cycle service level** on origin-time **Tier A** SKUs, achieved empirical coverage must fall within **93.0%?97.0% at each individual horizon (`1w` through `7w`)**, not only pooled.
+  - Lead times in days convert to protection weeks via `ceil(lead_time_days / 7) + review_weeks` (e.g., 10 lead days + 1 review week = `2 + 1 = 3` protection weeks).
