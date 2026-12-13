@@ -28,8 +28,8 @@ def save_drafts(df: pd.DataFrame, path: Path) -> None:
 
 
 def main() -> None:
-    st.set_page_config(page_title="Inventory Copilot ? Draft PO Review", layout="wide")
-    st.title("Inventory Copilot ? Draft Purchase Order Review")
+    st.set_page_config(page_title="Inventory Copilot — Draft PO Review", layout="wide")
+    st.title("Inventory Copilot — Draft Purchase Order Review")
 
     po_path_str = st.sidebar.text_input("Draft PO CSV Path", value=str(DEFAULT_PO_PATH))
     po_path = Path(po_path_str)
@@ -64,7 +64,7 @@ def main() -> None:
     c1, c2, c3, c4, c5 = st.columns(5)
     c1.metric("Total Draft Lines", f"{len(df):,}")
     c2.metric("Pending Approval", f"{int(pending_mask.sum()):,}")
-    c3.metric("Approved", f"{int(approved_mask.sum()):,}", f"?{df.loc[approved_mask, 'est_po_cost'].astype(float).sum():,.2f}")
+    c3.metric("Approved", f"{int(approved_mask.sum()):,}", f"£{df.loc[approved_mask, 'est_po_cost'].astype(float).sum():,.2f}")
     c4.metric("Rejected", f"{int(rejected_mask.sum()):,}")
     c5.metric("Flagged >1w Horizon", f"{int((df['service_level_warning'].astype(str) != '').sum()):,}")
 
@@ -146,7 +146,7 @@ def main() -> None:
         return
 
     options = [
-        f"{r['draft_id']} | {r['supplier']} | Tier {r['tier']} | Qty {r['recommended_order_qty']} (?{float(r['est_po_cost']):,.2f}) | {r['po_status']}"
+        f"{r['draft_id']} | {r['supplier']} | Tier {r['tier']} | Qty {r['recommended_order_qty']} (£{float(r['est_po_cost']):,.2f}) | {r['po_status']}"
         for _, r in filtered.iterrows()
     ]
     selected_label = st.selectbox("Select Draft PO Line", options)
@@ -160,7 +160,7 @@ def main() -> None:
     m4.metric("Safety Stock", f"{float(row['safety_stock']):.1f}")
     m5.metric("Reorder Point", f"{float(row['reorder_point']):.1f}")
     m6.metric("Suggested Qty", int(row["recommended_order_qty"]), f"MOQ {int(row['moq'])}")
-    m7.metric("Est. Cost", f"?{float(row['est_po_cost']):,.2f}")
+    m7.metric("Est. Cost", f"£{float(row['est_po_cost']):,.2f}")
 
     if str(row["service_level_warning"]):
         st.warning(f"**Service-Level Warning:** {row['service_level_warning']}")

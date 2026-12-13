@@ -44,8 +44,8 @@ python scripts/evaluate_models.py --input data/raw/online_retail_II.xlsx
 - **Fail-Loud Validation:** A bad input file stops the run and explains why before writing any rows.
 - **Production Closure Calendar:** Historical `detect_closed_weeks()` flags storewide shutdown weeks (`2009-12-28`, `2010-12-27`) via full-sample median so moving averages and training targets do not treat closed doors as zero demand. In production, the client provides their closure calendar explicitly as an input.
 - **Calendar Feature Guardrail (`week_of_year`):** Keep `week_of_year` when a client has at least 2 full years of history; for clients with fewer than 2 years of history, train without `week_of_year` so trees cannot memorize single-year noise.
-- **Model Objective Rule:** Tune LightGBM (`regression_l1` vs. `tweedie`) on origins 3?6 (where `n_train_rows >= 50k`) by 4-week WAPE, rejecting any objective with Tier A bias < `-0.10` to prevent median-collapse stockouts.
-- **Tier A Ship Rule (Evaluated on Held-Out Origins 7?12, Origin-Time Tiers):** Ship `lgb_tweedie` for Tier A only if (1) pooled 4-week WAPE beats the best baseline by >= `0.03` absolute, (2) Tier A `|bias| <= 0.10`, and (3) the 4-week WAPE win holds in >= `4` of `6` held-out origins individually.
+- **Model Objective Rule:** Tune LightGBM (`regression_l1` vs. `tweedie`) on origins 3£6 (where `n_train_rows >= 50k`) by 4-week WAPE, rejecting any objective with Tier A bias < `-0.10` to prevent median-collapse stockouts.
+- **Tier A Ship Rule (Evaluated on Held-Out Origins 7–12, Origin-Time Tiers):** Ship `lgb_tweedie` for Tier A only if (1) pooled 4-week WAPE beats the best baseline by >= `0.03` absolute, (2) Tier A `|bias| <= 0.10`, and (3) the 4-week WAPE win holds in >= `4` of `6` held-out origins individually.
 - **Tier B & Tier C Replenishment Policy:** Because every PO is human-approved before release:
   - **Tier B:** Use `ma4` (`0.730` 4w WAPE, beating zero) to suggest a reorder quantity labeled **low confidence**, paired with a wider safety stock buffer.
   - **Tier C:** `ma4` (`0.840` origin-time / `0.955` full-sample) is close to zero-forecast error; manage via a deterministic **min/max rule** rather than ML forecasting.
@@ -54,7 +54,7 @@ python scripts/evaluate_models.py --input data/raw/online_retail_II.xlsx
 
 **Ship Decision:** **Ship `lgb_tweedie` for Tier A** on this dataset (beats best baseline `ma13` by `0.057` 4-week WAPE, Tier A bias = `-0.043`, wins `6/6` held-out origins from Jun to Nov 2011). Note: `roll_mean_4` and `roll_mean_13` dominate feature gain, making the shipped model a **calibrated moving average with lifecycle awareness** (`weeks_since_last_sale`, `weeks_since_first_sale`, `zero_week_share`) suited to portfolio churn (`-1.5%` storewide YoY vs. `-30.8%` on established SKUs). In client engagements, the backtest is re-run on each client's own historical data before shipping.
 
-### Held-Out Evaluation (Origins 7?12, Jun?Nov 2011): Overall
+### Held-Out Evaluation (Origins 7–12, Jun–Nov 2011): Overall
 
 | Method | 4w WAPE (Primary) | 4w Bias | 1w WAPE | 1w Bias | SKUs |
 | --- | :---: | :---: | :---: | :---: | :---: |
@@ -66,7 +66,7 @@ python scripts/evaluate_models.py --input data/raw/online_retail_II.xlsx
 | `seasonal_scaled` | 0.871 | +0.287 | 1.165 | +0.287 | 3,296 |
 | `seasonal_naive` | 0.974 | +0.442 | 1.273 | +0.442 | 3,296 |
 
-### Held-Out Evaluation (Origins 7?12): By Origin-Time Trailing-52w Tier (Leak-Free)
+### Held-Out Evaluation (Origins 7–12): By Origin-Time Trailing-52w Tier (Leak-Free)
 
 | Tier | Method | 4w WAPE | 4w Bias | 1w WAPE | 1w Bias | SKUs |
 | --- | --- | :---: | :---: | :---: | :---: | :---: |
@@ -82,7 +82,7 @@ python scripts/evaluate_models.py --input data/raw/online_retail_II.xlsx
 | **C** | **`ma4` (Min/Max Rule Policy)** | **0.840** | **-0.274** | **1.059** | **-0.274** | 1,983 |
 | **C** | `lgb_tweedie` | 1.030 | +0.164 | 1.306 | +0.164 | 1,983 |
 
-### Held-Out Evaluation (Origins 7?12): By Full-Timeline Tier (Reference)
+### Held-Out Evaluation (Origins 7–12): By Full-Timeline Tier (Reference)
 
 | Tier | Method | 4w WAPE | 4w Bias | 1w WAPE | 1w Bias | SKUs |
 | --- | --- | :---: | :---: | :---: | :---: | :---: |
@@ -100,18 +100,18 @@ python scripts/evaluate_models.py --input data/raw/online_retail_II.xlsx
   - `wape_1w`: Weekly WAPE across all individual weeks in the forecast horizon (`sum(|forecast - actual|) / sum(actual)`).
   - `wape_4w`: Cumulative 4-week lead-time WAPE (`sum(|sum_4w(forecast) - sum_4w(actual)|) / sum(actual)`), allowing intra-window weekly timing noise to cancel.
   - `bias_1w` and `bias_4w`: Signed relative error (`sum(forecast - actual) / sum(actual)`). Because summation is linear, `bias_1w` and `bias_4w` are mathematically identical across complete 4-week windows.
-- **Multi-Horizon Coverage (Lead Time 1?6w + 1w Review = 1?7w):**
-  - Complete rolling origins (step 4 from `t=52` on the 104-week matrix ending `2011-11-28`): **13 origins** for horizons `1w?4w` (last origin `2011-11-07`) and **12 origins** for horizons `5w?7w` (last origin `2011-10-10`). Any incomplete window past `2011-12-04` is dropped, never zero-padded.
+- **Multi-Horizon Coverage (Lead Time 1–6w + 1w Review = 1–7w):**
+  - Complete rolling origins (step 4 from `t=52` on the 104-week matrix ending `2011-11-28`): **13 origins** for horizons `1w£4w` (last origin `2011-11-07`) and **12 origins** for horizons `5w£7w` (last origin `2011-10-10`). Any incomplete window past `2011-12-04` is dropped, never zero-padded.
 - **Week 2 Safety Stock Pass Mark:**
   - Quantiles are calibrated strictly on backtest residuals (`actual - forecast`) whose target windows closed on or before the decision origin (avoiding double-counting bias).
-  - For a **95% target cycle service level** on origin-time **Tier A** SKUs, achieved empirical coverage must fall within **93.0%?97.0% at each individual horizon (`1w` through `7w`)**, not only pooled.
+  - For a **95% target cycle service level** on origin-time **Tier A** SKUs, achieved empirical coverage must fall within **93.0%–97.0% at each individual horizon (`1w` through `7w`)**, not only pooled.
   - Lead times in days convert to protection weeks via `ceil(lead_time_days / 7) + review_weeks` (e.g., 10 lead days + 1 review week = `2 + 1 = 3` protection weeks).
 
 ## Week 2 Results: Safety Stock Audit & Draft Purchase Orders
 
 - **Safety Stock Policy (`empirical_scaled` Default):** Calibrate quantiles of trailing-13w-mean-scaled residuals (`(actual - forecast) / trailing_mean_13`) by ABC tier and protection horizon (`ceil(lead_time_days / 7) + review_weeks`), floored at `0`, using strictly closed calibration windows (`window_end <= decision_origin`, where `window_end = t_cal + h` is exclusive). Volatility-bucketed quantiles were tested diagnostically but not made default (overall Tier A coverage stayed flat at `91.7%` vs. `91.8%` while raising average stock ~10%).
-- **Held-Out Service-Level Audit (Origins 7?12, Tier A, 95% Target, Pass = 93.0%?97.0% Each Horizon):**
-  - **1w:** **93.3%** coverage (`2.04w` avg SS) ? **PASS**
-  - **2w?7w:** **90.1%?92.6%** coverage (`3.57w` to `10.74w` avg SS) ? **FAIL** (undercoverage during summer-to-autumn demand ramp). Draft PO lines with `protection_weeks > 1` carry an explicit `UNVERIFIED_ABOVE_1W` warning.
-- **Equal-Average-Stock Benchmark (Client Pitch):** At identical average safety stock (`6.33w` pooled across `1w?7w`), empirical scaled quantiles deliver **+1.3 percentage points** higher coverage than the textbook parametric normal formula (`91.8%` vs. `90.5%`) on this retail dataset.
+- **Held-Out Service-Level Audit (Origins 7–12, Tier A, 95% Target, Pass = 93.0%–97.0% Each Horizon):**
+  - **1w:** **93.3%** coverage (`2.04w` avg SS) — **PASS**
+  - **2w£7w:** **90.1%–92.6%** coverage (`3.57w` to `10.74w` avg SS) — **FAIL** (undercoverage during summer-to-autumn demand ramp). Draft PO lines with `protection_weeks > 1` carry an explicit `UNVERIFIED_ABOVE_1W` warning.
+- **Equal-Average-Stock Benchmark (Client Pitch):** At identical average safety stock (`6.33w` pooled across `1w£7w`), empirical scaled quantiles deliver **+1.3 percentage points** higher coverage than the textbook parametric normal formula (`91.8%` vs. `90.5%`) on this retail dataset.
 - **Human-in-the-Loop PO Governance (`reorder.py`):** All generated purchase orders are marked `DRAFT_REQUIRES_HUMAN_APPROVAL`, round positive order quantities up to supplier `moq`, label Tier B orders `LOW_CONFIDENCE_MA4`, and manage Tier C via a deterministic min/max rule.
