@@ -1,11 +1,13 @@
-﻿from __future__ import annotations
+from __future__ import annotations
 
 import argparse
-import pandas as pd
+import os
 from pathlib import Path
 
+import pandas as pd
+from dotenv import load_dotenv
+
 from invcopilot.features import detect_closed_weeks, origin_tiers, weekly_demand
-from invcopilot.forecast import moving_average
 from invcopilot.ingest import load_raw
 from invcopilot.ml_model import fit_predict
 from invcopilot.reorder import build_reorder_recommendations, draft_purchase_orders
@@ -19,11 +21,13 @@ from invcopilot.validate import clean_sales
 
 
 def main() -> int:
+    load_dotenv()
     parser = argparse.ArgumentParser()
     parser.add_argument("--input", type=Path, default=Path("data/raw/online_retail_II.xlsx"))
     parser.add_argument("--origin", type=int, default=100, help="Decision week index (100 = 2011-11-07)")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--out", type=Path, default=Path("reports"))
+    parser.add_argument("--sync-db", action="store_true", help="Upsert synthetic ERP tables & draft POs to DATABASE_URL")
     args = parser.parse_args()
 
     raw = load_raw(args.input)
@@ -98,7 +102,8 @@ def main() -> int:
     print(f"Total draft PO units      : {int(pos['recommended_order_qty'].sum()):,}")
     print(f"Total est. PO spend       : £{pos['est_po_cost'].sum():,.2f}")
     print(f"Lines flagged >1w warning : {int((pos['service_level_warning'] != '').sum())} / {len(pos)}")
-    print("\n--- Breakdown by Tier ---")
+    print("
+--- Breakdown by Tier ---")
     print(
         pos.groupby("tier", as_index=False)
         .agg(
@@ -108,16 +113,34 @@ def main() -> int:
         )
         .to_string(index=False)
     )
-    print("\n--- Top 10 Draft PO Lines (All Require Human Approval) ---")
-    cols = [
-        "supplier", "stock_code", "tier", "protection_weeks", "on_hand",
-        "reorder_point", "moq", "recommended_order_qty", "est_po_cost", "po_status",
-    ]
-    print(pos[cols].head(10).to_string(index=False))
 
     args.out.mkdir(parents=True, exist_ok=True)
     recs.to_csv(args.out / "week2_reorder_recommendations.csv", index=False)
-    pos.to_csv(args.out / "week2_draft_purchase_orders.csv", index=False)
+    pos.to_csv(out_po_path, index=False)
+
+    if args.sync_db:
+        db_url = os.getenv("DATABASE_URL")
+        if not db_url:
+            print("ERROR: --sync-db requested but DATABASE_URL is not set in environment or .env")
+            return 1
+        import psycopg
+        from invcopilot.db_po import (
+            ensure_po_schema,
+            upsert_draft_purchase_orders,
+            upsert_stock_levels,
+            upsert_supplier_terms,
+        )
+
+        with psycopg.connect(db_url) as conn:
+            ensure_po_schema(conn)
+            n_sup = upsert_supplier_terms(conn, supplier_terms)
+            n_stk = upsert_stock_levels(conn, stock_levels)
+            n_po = upsert_draft_purchase_orders(conn, pos)
+        print(
+            f"
+Supabase sync complete -> supplier_terms={n_sup:,} | "
+            f"stock_levels={n_stk:,} | draft_purchase_orders={n_po:,}"
+        )
     return 0
 
 
