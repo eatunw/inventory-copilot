@@ -1,4 +1,4 @@
-"""Streamlit Draft Purchase Order Review Screen with Supabase / CSV Audit Trail."""
+﻿"""Streamlit Draft Purchase Order Review Screen with Supabase / CSV Audit Trail."""
 from __future__ import annotations
 
 import os
@@ -65,11 +65,15 @@ def save_csv_drafts_and_audit(
 
 def main() -> None:
     load_dotenv()
-    st.set_page_config(page_title="Inventory Copilot — Draft PO Review", layout="wide")
-    st.title("Inventory Copilot — Draft Purchase Order Review")
+    st.set_page_config(page_title="Inventory Copilot - Draft PO Review", layout="wide")
+    st.title("Inventory Copilot \u2014 Draft Purchase Order Review")
 
     db_url = os.getenv("DATABASE_URL", "")
-    backend_options = ["Supabase Postgres (DATABASE_URL)", "Local CSV"] if db_url else ["Local CSV", "Supabase Postgres (DATABASE_URL)"]
+    backend_options = (
+        ["Supabase Postgres (DATABASE_URL)", "Local CSV"]
+        if db_url
+        else ["Local CSV", "Supabase Postgres (DATABASE_URL)"]
+    )
     backend = st.sidebar.radio("Storage Backend", backend_options, index=0)
     use_db = backend.startswith("Supabase")
 
@@ -86,7 +90,6 @@ def main() -> None:
                 ensure_po_schema,
                 fetch_draft_purchase_orders,
                 fetch_po_audit_log,
-                record_po_decisions,
             )
 
             with psycopg.connect(db_url) as conn:
@@ -99,9 +102,7 @@ def main() -> None:
 
         if df.empty:
             st.warning(
-                "No rows found in `draft_purchase_orders`. Run:
-
-"
+                "No rows found in `draft_purchase_orders`. Run: "
                 "`python scripts/run_week2_demo.py --input data/raw/online_retail_II.xlsx --sync-db`"
             )
             return
@@ -144,7 +145,7 @@ def main() -> None:
     c3.metric(
         "Approved",
         f"{int(approved_mask.sum()):,}",
-        f"£{df.loc[approved_mask, 'est_po_cost'].astype(float).sum():,.2f}",
+        f"\u00a3{df.loc[approved_mask, 'est_po_cost'].astype(float).sum():,.2f}",
     )
     c4.metric("Rejected", f"{int(rejected_mask.sum()):,}")
     c5.metric("Flagged >1w Horizon", f"{int((df['service_level_warning'].astype(str) != '').sum()):,}")
@@ -251,7 +252,7 @@ def main() -> None:
     st.subheader("Inspect & Decide on Individual Draft PO Line")
     if not filtered.empty:
         options = [
-            f"{r['draft_id']} | {r['supplier']} | Tier {r['tier']} | Qty {r['recommended_order_qty']} (£{float(r['est_po_cost']):,.2f}) | {r['po_status']}"
+            f"{r['draft_id']} | {r['supplier']} | Tier {r['tier']} | Qty {r['recommended_order_qty']} (\u00a3{float(r['est_po_cost']):,.2f}) | {r['po_status']}"
             for _, r in filtered.iterrows()
         ]
         selected_label = st.selectbox("Select Draft PO Line", options)
@@ -266,7 +267,7 @@ def main() -> None:
         m4.metric("Safety Stock", f"{float(row['safety_stock']):.1f}")
         m5.metric("Reorder Point", f"{float(row['reorder_point']):.1f}")
         m6.metric("Suggested Qty", int(row["recommended_order_qty"]), f"MOQ {int(row['moq'])}")
-        m7.metric("Est. Cost", f"£{float(row['est_po_cost']):,.2f}")
+        m7.metric("Est. Cost", f"\u00a3{float(row['est_po_cost']):,.2f}")
 
         if str(row["service_level_warning"]):
             st.warning(f"**Service-Level Warning:** {row['service_level_warning']}")

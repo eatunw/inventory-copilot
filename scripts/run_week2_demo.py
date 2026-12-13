@@ -1,4 +1,4 @@
-from __future__ import annotations
+﻿from __future__ import annotations
 
 import argparse
 import os
@@ -100,10 +100,9 @@ def main() -> int:
     print(f"Total SKUs evaluated      : {len(recs)}")
     print(f"Draft PO lines triggered  : {len(pos)}")
     print(f"Total draft PO units      : {int(pos['recommended_order_qty'].sum()):,}")
-    print(f"Total est. PO spend       : £{pos['est_po_cost'].sum():,.2f}")
+    print(f"Total est. PO spend       : \u00a3{pos['est_po_cost'].sum():,.2f}")
     print(f"Lines flagged >1w warning : {int((pos['service_level_warning'] != '').sum())} / {len(pos)}")
-    print("
---- Breakdown by Tier ---")
+    print("\n--- Breakdown by Tier ---")
     print(
         pos.groupby("tier", as_index=False)
         .agg(
@@ -137,8 +136,7 @@ def main() -> int:
             n_stk = upsert_stock_levels(conn, stock_levels)
             n_po = upsert_draft_purchase_orders(conn, pos)
         print(
-            f"
-Supabase sync complete -> supplier_terms={n_sup:,} | "
+            f"\nSupabase sync complete -> supplier_terms={n_sup:,} | "
             f"stock_levels={n_stk:,} | draft_purchase_orders={n_po:,}"
         )
     return 0
