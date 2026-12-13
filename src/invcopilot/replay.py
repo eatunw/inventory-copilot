@@ -1,4 +1,4 @@
-﻿"""Weekly inventory policy replay simulator with frontier sweeps, cap-binding telemetry, and SKU subset splits."""
+﻿"""Weekly inventory policy replay simulator with fair (s,S) deadband, segment stockouts, ablations, and oracle bound."""
 from __future__ import annotations
 
 import math
@@ -9,7 +9,7 @@ import pandas as pd
 
 from invcopilot.features import origin_tiers
 from invcopilot.ml_model import fit_predict
-from invcopilot.reorder import build_reorder_recommendations, round_up_to_moq
+from invcopilot.reorder import round_up_to_moq
 from invcopilot.safety_stock import (
     compute_scaled_quantile_safety_stock,
     protection_weeks,
@@ -21,6 +21,7 @@ from invcopilot.safety_stock import (
 class ReplayMetrics:
     policy_name: str
     knob_label: str
+    deadband_weeks: float
     seed: int
     sku_subset: str
     weeks_simulated: int
@@ -29,6 +30,8 @@ class ReplayMetrics:
     unit_fill_rate: float
     sku_week_stockouts: int
     stockout_week_rate: float
+    stockout_rate_smooth: float
+    stockout_rate_intermittent: float
     avg_on_hand_units: float
     avg_stock_value_gbp: float
     total_po_lines: int
@@ -42,6 +45,7 @@ class ReplayMetrics:
         return {
             "policy": self.policy_name,
             "knob": self.knob_label,
+            "deadband_w": self.deadband_weeks,
             "seed": self.seed,
             "subset": self.sku_subset,
             "weeks": self.weeks_simulated,
@@ -49,6 +53,8 @@ class ReplayMetrics:
             "fill_rate_pct": round(self.unit_fill_rate * 100.0, 2),
             "stockout_sku_weeks": self.sku_week_stockouts,
             "stockout_rate_pct": round(self.stockout_week_rate * 100.0, 2),
+            "stockout_smooth_pct": round(self.stockout_rate_smooth * 100.0, 2),
+            "stockout_interm_pct": round(self.stockout_rate_intermittent * 100.0, 2),
             "avg_stock_value_gbp": round(self.avg_stock_value_gbp, 2),
             "total_po_lines": self.total_po_lines,
             "total_ordered_units": self.total_ordered_units,
@@ -78,25 +84,6 @@ def build_smooth_matrix(
     return smooth
 
 
-def stratified_sku_split(
-    weekly: pd.DataFrame,
-    ref_week_idx: int = 56,
-    seed: int = 42,
-) -> tuple[list[str], list[str]]:
-    """Split SKUs 50/50 stratified by origin-time ABC tier at `ref_week_idx`."""
-    rng = np.random.default_rng(seed)
-    tiers = origin_tiers(weekly, t=ref_week_idx, trailing_weeks=52).reindex(weekly.columns).fillna("C")
-    dev_skus: list[str] = []
-    holdout_skus: list[str] = []
-    for tier in ("A", "B", "C"):
-        t_skus = sorted(tiers.index[tiers == tier].tolist())
-        perm = rng.permutation(len(t_skus))
-        mid = len(t_skus) // 2
-        dev_skus.extend([t_skus[i] for i in perm[:mid]])
-        holdout_skus.extend([t_skus[i] for i in perm[mid:]])
-    return sorted(dev_skus), sorted(holdout_skus)
-
-
 def compute_segmented_capped_safety_stock(
     cal_residuals: pd.DataFrame,
     smooth_matrix: np.ndarray,
@@ -111,10 +98,7 @@ def compute_segmented_capped_safety_stock(
     min_scale: float = 2.0,
     max_ss_weeks: float = 6.0,
 ) -> tuple[dict[int, np.ndarray], dict[int, np.ndarray], np.ndarray]:
-    """Segment SKUs by intermittency (zero_week_share <= 0.30 vs > 0.30) and cap SS at max_ss_weeks.
-
-    Returns (ss_by_h, capped_mask_by_h, smooth_mask).
-    """
+    """Segment SKUs by intermittency (zero_week_share <= 0.30 vs > 0.30) and cap SS at max_ss_weeks."""
     max_t = smooth_matrix.shape[0] - 1
     smooth_mask = smooth_matrix[min(max(decision_origin, 0), max_t)]
     closed_cal = cal_residuals.loc[cal_residuals["window_end"] <= decision_origin]
@@ -153,10 +137,13 @@ def compute_segmented_capped_safety_stock(
                 mask = (tier_arr == tier) & (smooth_mask == smooth_flag)
                 if not mask.any():
                     continue
-                errs = re_scaled[t_mask & (is_smooth_cal == smooth_flag)]
-                if len(errs) < 20:
-                    errs = re_scaled[t_mask]
-                q_val = float(np.quantile(errs, service_level)) if len(errs) > 0 else 0.0
+                if service_level <= 0.0:
+                    q_val = 0.0
+                else:
+                    errs = re_scaled[t_mask & (is_smooth_cal == smooth_flag)]
+                    if len(errs) < 20:
+                        errs = re_scaled[t_mask]
+                    q_val = float(np.quantile(errs, service_level)) if len(errs) > 0 else 0.0
                 raw_ss = np.maximum(0.0, q_val * sku_scale[mask])
                 cap_h[mask] = (raw_ss > ss_cap[mask] + 1e-9) & (ss_cap[mask] > 0.0)
                 ss_h[mask] = np.minimum(raw_ss, ss_cap[mask])
@@ -208,6 +195,7 @@ def run_policy_replay(
     end_week_idx: int = 100,
     policy_mode: str = "copilot_v2_frozen",
     knob_value: float | None = None,
+    order_cycle_weeks: float = 1.0,
     cal_df: pd.DataFrame | None = None,
     lgb_cache: dict[int, dict[int, np.ndarray]] | None = None,
     smooth_matrix: np.ndarray | None = None,
@@ -216,7 +204,9 @@ def run_policy_replay(
     seed: int = 42,
     retrain_every: int = 4,
 ) -> ReplayMetrics:
-    """Replay weekly ordering and lost-sales fulfillment from `start_week_idx` through `end_week_idx`."""
+    """Replay weekly ordering and lost-sales fulfillment using one unified deadband rule across all policies:
+    Trigger when `net_inventory <= ROP` (and `ROP > 0`), order up to `S = ROP + order_cycle_weeks * tr_mean_ma13`.
+    """
     all_skus = list(weekly.columns)
     all_sku_to_idx = {s: i for i, s in enumerate(all_skus)}
 
@@ -231,13 +221,11 @@ def run_policy_replay(
     values = weekly.to_numpy(dtype=float)[:, col_indices]
     closed_arr = is_closed.to_numpy(dtype=bool)
 
-    if smooth_matrix is None and policy_mode == "copilot_v2_frozen":
+    if smooth_matrix is None:
         full_sm = build_smooth_matrix(weekly, is_closed)
         sm_sub = full_sm[:, col_indices]
-    elif smooth_matrix is not None:
-        sm_sub = smooth_matrix[:, col_indices]
     else:
-        sm_sub = np.empty((0, 0), dtype=bool)
+        sm_sub = smooth_matrix[:, col_indices]
 
     sub_sku_to_idx = {s: i for i, s in enumerate(skus)}
 
@@ -261,6 +249,11 @@ def run_policy_replay(
     total_shipped = 0.0
     stockout_sku_weeks = 0
     active_sku_weeks = 0
+    stockout_smooth_weeks = 0
+    active_smooth_weeks = 0
+    stockout_interm_weeks = 0
+    active_interm_weeks = 0
+
     weekly_stock_values: list[float] = []
     weekly_on_hand_units: list[float] = []
     total_po_lines = 0
@@ -274,6 +267,8 @@ def run_policy_replay(
     cap_hit_smooth = 0
     cap_eval_interm = 0
     cap_hit_interm = 0
+
+    max_sm_t = sm_sub.shape[0] - 1
 
     for t in range(start_week_idx, end_week_idx + 1):
         # 1. Receive POs arriving on or before week t
@@ -294,8 +289,17 @@ def run_policy_replay(
             total_demand += float(demand_t.sum())
             total_shipped += float(shipped_t.sum())
             dem_pos = demand_t > 0
+            so_mask = dem_pos & (shipped_t < demand_t - 1e-9)
+
             active_sku_weeks += int(dem_pos.sum())
-            stockout_sku_weeks += int((dem_pos & (shipped_t < demand_t - 1e-9)).sum())
+            stockout_sku_weeks += int(so_mask.sum())
+
+            sm_t = sm_sub[min(max(t, 0), max_sm_t)]
+            active_smooth_weeks += int((dem_pos & sm_t).sum())
+            stockout_smooth_weeks += int((so_mask & sm_t).sum())
+            active_interm_weeks += int((dem_pos & (~sm_t)).sum())
+            stockout_interm_weeks += int((so_mask & (~sm_t)).sum())
+
             weekly_stock_values.append(float((on_hand * unit_costs).sum()))
             weekly_on_hand_units.append(float(on_hand.sum()))
             sim_weeks += 1
@@ -306,49 +310,61 @@ def run_policy_replay(
             on_order[sku_i] += qty
         net_inv = on_hand + on_order
 
-        # 4. Generate order quantities at review point t (strictly data < t + 1)
+        # 4. Compute Reorder Point (ROP) per policy
         decision_t = t + 1
         tr_mean, _ = trailing_open_stats(values, closed_arr, t=decision_t, window=13)
         ma4_rate, _ = trailing_open_stats(values, closed_arr, t=decision_t, window=4)
         tiers = origin_tiers(weekly.iloc[:, col_indices], t=decision_t, trailing_weeks=52).reindex(skus).fillna("C")
+        tier_arr = tiers.to_numpy()
 
         if policy_mode == "naive_rop":
             mult = float(knob_value) if knob_value is not None else 2.0
             knob_lbl = f"{mult:.1f}w_rop"
             rop = mult * tr_mean
-            raw_qty = np.where(net_inv < rop, np.maximum(0.0, rop - net_inv), 0.0)
-            order_qty = np.array([round_up_to_moq(raw_qty[i], int(moqs[i])) for i in range(n_skus)], dtype=int)
         elif policy_mode == "ma13_flat_buffer":
             buf_w = float(knob_value) if knob_value is not None else 1.0
             knob_lbl = f"+{buf_w:.1f}w_buf"
-            order_up_to = (prot_weeks + buf_w) * tr_mean
-            raw_qty = np.where(net_inv <= order_up_to, np.maximum(0.0, order_up_to - net_inv), 0.0)
-            order_qty = np.array([round_up_to_moq(raw_qty[i], int(moqs[i])) for i in range(n_skus)], dtype=int)
-        elif policy_mode in {"copilot_v1_current", "copilot_v2_frozen"}:
+            rop = (prot_weeks + buf_w) * tr_mean
+        elif policy_mode in {
+            "copilot_v1_current",
+            "copilot_v2_frozen",
+            "copilot_v2_ma13_bc",
+            "copilot_v2_all_ma13",
+            "oracle_perfect_fcst",
+        }:
             sl = float(knob_value) if knob_value is not None else 0.95
-            knob_lbl = f"sl={sl:.2f}"
-            if lgb_cache is not None and decision_t in lgb_cache:
-                preds_t = {h: lgb_cache[decision_t][h][col_indices] for h in horizons}
+            knob_lbl = f"buf={sl:.2f}"
+            if policy_mode == "oracle_perfect_fcst":
+                fcsts_by_h = {
+                    h: values[decision_t : min(decision_t + h, len(values))].sum(axis=0)
+                    for h in horizons
+                }
+            elif policy_mode == "copilot_v2_all_ma13":
+                fcsts_by_h = {h: tr_mean * float(h) for h in horizons}
             else:
-                if local_lgb is None or (decision_t - last_fit_week) >= retrain_every:
-                    local_lgb = fit_predict(
-                        values,
-                        closed_arr,
-                        origin=decision_t,
-                        train_horizons=horizons,
-                        predict_horizons=horizons,
-                        objective="tweedie",
-                        week_index=weekly.index,
-                    )
-                    last_fit_week = decision_t
-                preds_t = local_lgb
+                if lgb_cache is not None and decision_t in lgb_cache:
+                    preds_t = {h: lgb_cache[decision_t][h][col_indices] for h in horizons}
+                else:
+                    if local_lgb is None or (decision_t - last_fit_week) >= retrain_every:
+                        local_lgb = fit_predict(
+                            values,
+                            closed_arr,
+                            origin=decision_t,
+                            train_horizons=horizons,
+                            predict_horizons=horizons,
+                            objective="tweedie",
+                            week_index=weekly.index,
+                        )
+                        last_fit_week = decision_t
+                    preds_t = local_lgb
 
-            tier_arr = tiers.to_numpy()
-            fcsts_by_h = {
-                h: np.where(tier_arr == "A", preds_t[h], ma4_rate * float(h))
-                for h in horizons
-            }
-            assert cal_df is not None, "cal_df required for copilot policies"
+                bc_rate = tr_mean if policy_mode == "copilot_v2_ma13_bc" else ma4_rate
+                fcsts_by_h = {
+                    h: np.where(tier_arr == "A", preds_t[h], bc_rate * float(h))
+                    for h in horizons
+                }
+
+            assert cal_df is not None, "cal_df required for copilot / oracle policies"
             if policy_mode == "copilot_v1_current":
                 ss_by_h, _ = compute_scaled_quantile_safety_stock(
                     cal_df,
@@ -386,25 +402,28 @@ def run_policy_replay(
                         cap_eval_interm += 1
                         cap_hit_interm += int(is_cap)
 
-            stock_df = pd.DataFrame({"stock_code": skus, "on_hand": on_hand.astype(int)})
-            on_order_map = {skus[i]: int(on_order[i]) for i in range(n_skus) if on_order[i] > 0}
-            recs = build_reorder_recommendations(
-                snapshot_date=str(weekly.index[min(decision_t, len(weekly) - 1)].date()),
-                skus=skus,
-                tiers=tiers,
-                trailing_weekly_mean=tr_mean,
-                forecasts_by_horizon=fcsts_by_h,
-                safety_stock_by_horizon=ss_by_h,
-                supplier_terms=supplier_terms,
-                stock_levels=stock_df,
-                on_order_by_sku=on_order_map,
-                review_weeks=1,
-            )
-            order_qty = recs["recommended_order_qty"].to_numpy(dtype=int)
+            rop = np.zeros(n_skus, dtype=float)
+            for i in range(n_skus):
+                if tier_arr[i] == "C":
+                    rop[i] = 2.0 * tr_mean[i]
+                else:
+                    h_i = int(prot_weeks[i])
+                    rop[i] = float(fcsts_by_h[h_i][i]) + float(ss_by_h[h_i][i])
         else:
             raise ValueError(f"Unknown policy_mode: {policy_mode}")
 
-        # 5. Place orders into pipeline
+        # 5. Unified deadband across EVERY policy:
+        # Trigger when net_inv <= ROP (with ROP > 0), order up to S = ROP + order_cycle_weeks * tr_mean (ma13)
+        order_up_to = np.where(
+            tier_arr == "C",
+            np.maximum(rop, (2.0 + float(order_cycle_weeks)) * tr_mean),
+            rop + float(order_cycle_weeks) * tr_mean,
+        )
+        trigger = (rop > 0.0) & (net_inv <= rop)
+        raw_qty = np.where(trigger, np.maximum(0.0, order_up_to - net_inv), 0.0)
+        order_qty = np.array([round_up_to_moq(raw_qty[i], int(moqs[i])) for i in range(n_skus)], dtype=int)
+
+        # 6. Place orders into pipeline
         for i in range(n_skus):
             q = int(order_qty[i])
             if q > 0:
@@ -415,9 +434,12 @@ def run_policy_replay(
 
     fill_rate = (total_shipped / total_demand) if total_demand > 0 else 1.0
     stockout_rate = (stockout_sku_weeks / active_sku_weeks) if active_sku_weeks > 0 else 0.0
+    so_smooth_rate = (stockout_smooth_weeks / active_smooth_weeks) if active_smooth_weeks > 0 else 0.0
+    so_interm_rate = (stockout_interm_weeks / active_interm_weeks) if active_interm_weeks > 0 else 0.0
     return ReplayMetrics(
         policy_name=policy_mode,
         knob_label=knob_lbl,
+        deadband_weeks=float(order_cycle_weeks),
         seed=seed,
         sku_subset=subset_label,
         weeks_simulated=sim_weeks,
@@ -426,6 +448,8 @@ def run_policy_replay(
         unit_fill_rate=fill_rate,
         sku_week_stockouts=stockout_sku_weeks,
         stockout_week_rate=stockout_rate,
+        stockout_rate_smooth=so_smooth_rate,
+        stockout_rate_intermittent=so_interm_rate,
         avg_on_hand_units=float(np.mean(weekly_on_hand_units)) if weekly_on_hand_units else 0.0,
         avg_stock_value_gbp=float(np.mean(weekly_stock_values)) if weekly_stock_values else 0.0,
         total_po_lines=total_po_lines,
