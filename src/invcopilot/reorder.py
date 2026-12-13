@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable
-from typing import Literal
 
 import numpy as np
 import pandas as pd
@@ -40,14 +39,16 @@ def build_reorder_recommendations(
 ) -> pd.DataFrame:
     """Compute deterministic reorder points and draft PO quantities per SKU.
 
+    - Counts net_inventory = on_hand + on_order so stock already on order is never ordered twice.
     - Tier A: Global LightGBM forecast + swappable safety stock.
     - Tier B: MA4 forecast labeled LOW_CONFIDENCE_MA4 + swappable safety stock.
     - Tier C: Deterministic min/max rule (min_weeks / max_weeks of trailing weekly demand).
-    - Every PO line is marked DRAFT_REQUIRES_HUMAN_APPROVAL.
+    - Every PO line carries a deterministic draft_id ({snapshot_date}:{stock_code}) and
+      is marked DRAFT_REQUIRES_HUMAN_APPROVAL.
     - Flags SKUs where protection_weeks > 1 under empirical_scaled because v1 met 95% coverage at 1w only.
     """
-    terms = supplier_terms.set_index("stock_code").reindex(skus)
-    stock = stock_levels.set_index("stock_code").reindex(skus)
+    terms = supplier_terms.drop_duplicates(subset=["stock_code"], keep="last").set_index("stock_code").reindex(skus)
+    stock = stock_levels.drop_duplicates(subset=["stock_code"], keep="last").set_index("stock_code").reindex(skus)
     tier_arr = tiers.reindex(skus).fillna("C").to_numpy()
     on_order_map = on_order_by_sku or {}
 
@@ -58,6 +59,10 @@ def build_reorder_recommendations(
     suppliers = terms["supplier"].fillna("UNKNOWN").to_numpy(dtype=str)
     on_hand = stock["on_hand"].fillna(0).to_numpy(dtype=int)
     on_order = np.array([int(on_order_map.get(s, 0)) for s in skus], dtype=int)
+
+    terms_synth = bool(terms["is_synthetic"].fillna(False).any()) if "is_synthetic" in terms.columns else False
+    stock_synth = bool(stock["is_synthetic"].fillna(False).any()) if "is_synthetic" in stock.columns else False
+    is_synthetic = terms_synth or stock_synth
 
     prot_weeks = np.array([protection_weeks(int(d), review_weeks=review_weeks) for d in lead_days], dtype=int)
 
@@ -76,6 +81,7 @@ def build_reorder_recommendations(
 
     base_df = pd.DataFrame(
         {
+            "draft_id": [f"{snapshot_date}:{s}" for s in skus],
             "snapshot_date": snapshot_date,
             "stock_code": skus,
             "tier": tier_arr,
@@ -104,7 +110,6 @@ def build_reorder_recommendations(
     for i in range(n_skus):
         t = tier_arr[i]
         if t == "C":
-            # Deterministic min/max rule for Tier C
             rop[i] = tier_c_min_weeks * trailing_weekly_mean[i]
             order_up_to[i] = tier_c_max_weeks * trailing_weekly_mean[i]
             ss_units[i] = 0.0
@@ -143,12 +148,34 @@ def build_reorder_recommendations(
     base_df["po_status"] = np.where(order_qty > 0, "DRAFT_REQUIRES_HUMAN_APPROVAL", "NO_ORDER")
     base_df["requires_human_approval"] = order_qty > 0
     base_df["service_level_warning"] = warnings
+    base_df["is_synthetic"] = is_synthetic
     return base_df
 
 
-def draft_purchase_orders(recommendations: pd.DataFrame) -> pd.DataFrame:
-    """Filter reorder recommendations to active draft PO lines grouped by supplier."""
+def draft_purchase_orders(
+    recommendations: pd.DataFrame,
+    existing_drafts: pd.DataFrame | None = None,
+) -> pd.DataFrame:
+    """Filter reorder recommendations to active draft PO lines, deduplicated by draft_id.
+
+    If `existing_drafts` is supplied (e.g., from a previous run), lines with an already-existing
+    `draft_id` are updated in place without creating duplicate rows, and any prior human
+    decision (`APPROVED` / `REJECTED`) is preserved.
+    """
     lines = recommendations.loc[recommendations["recommended_order_qty"] > 0].copy()
+    lines = lines.drop_duplicates(subset=["draft_id"], keep="last")
+
+    if existing_drafts is not None and not existing_drafts.empty and "draft_id" in existing_drafts.columns:
+        prior = existing_drafts.drop_duplicates(subset=["draft_id"], keep="last").set_index("draft_id")
+        if "po_status" in prior.columns:
+            decided_mask = lines["draft_id"].isin(
+                prior.index[prior["po_status"].isin(["APPROVED", "REJECTED"])]
+            )
+            if decided_mask.any():
+                decided_ids = lines.loc[decided_mask, "draft_id"]
+                lines.loc[decided_mask, "po_status"] = prior.loc[decided_ids, "po_status"].to_numpy()
+                lines.loc[decided_mask, "requires_human_approval"] = False
+
     if lines.empty:
         return lines
     lines = lines.sort_values(["supplier", "tier", "est_po_cost"], ascending=[True, True, False]).reset_index(drop=True)

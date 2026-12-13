@@ -101,3 +101,70 @@ def test_swappable_custom_safety_stock_fn():
     )
     assert rec.iloc[0]["safety_stock"] == 0.0
     assert rec.iloc[0]["recommended_order_qty"] == 0
+
+
+def test_on_order_prevents_double_ordering():
+    """Stock already on order must be counted in net_inventory so we never double-order."""
+    skus = ["SKU1", "SKU2"]
+    tiers = pd.Series(["A", "A"], index=skus)
+    fcsts = {2: np.array([20.0, 20.0])}
+    ss = {2: np.array([10.0, 10.0])}  # ROP = 30 for both
+    supplier_terms = pd.DataFrame(
+        {
+            "stock_code": skus,
+            "supplier": ["SUP1", "SUP1"],
+            "lead_time_days": [7, 7],  # 1w + 1w review = 2w
+            "moq": [1, 1],
+            "unit_cost": [2.0, 2.0],
+            "is_synthetic": [True, True],
+        }
+    )
+    stock_levels = pd.DataFrame(
+        {
+            "snapshot_date": ["2011-11-07", "2011-11-07"],
+            "stock_code": skus,
+            "on_hand": [12, 12],
+            "is_synthetic": [True, True],
+        }
+    )
+    # SKU1 has 20 on_order -> net=32 > ROP 30 -> order 0
+    # SKU2 has 10 on_order -> net=22 <= ROP 30 -> order 30 - 22 = 8 (not 18!)
+    rec = build_reorder_recommendations(
+        snapshot_date="2011-11-07",
+        skus=skus,
+        tiers=tiers,
+        trailing_weekly_mean=np.array([10.0, 10.0]),
+        forecasts_by_horizon=fcsts,
+        safety_stock_by_horizon=ss,
+        supplier_terms=supplier_terms,
+        stock_levels=stock_levels,
+        on_order_by_sku={"SKU1": 20, "SKU2": 10},
+    )
+    assert rec.loc[0, "net_inventory"] == 32
+    assert rec.loc[0, "recommended_order_qty"] == 0
+    assert rec.loc[1, "net_inventory"] == 22
+    assert rec.loc[1, "recommended_order_qty"] == 8
+    assert rec["is_synthetic"].all()
+
+
+def test_rerun_does_not_create_duplicate_drafts():
+    """Running draft_purchase_orders repeatedly on the same snapshot produces identical count & no duplicate draft_ids."""
+    skus = ["SKU_A", "SKU_B"]
+    tiers = pd.Series(["A", "B"], index=skus)
+    rec = build_reorder_recommendations(
+        snapshot_date="2011-11-07",
+        skus=skus,
+        tiers=tiers,
+        trailing_weekly_mean=np.array([10.0, 5.0]),
+        forecasts_by_horizon={2: np.array([20.0, 10.0])},
+        safety_stock_by_horizon={2: np.array([5.0, 5.0])},
+        supplier_terms=pd.DataFrame(
+            {"stock_code": skus, "supplier": ["SUP1", "SUP2"], "lead_time_days": [7, 7], "moq": [6, 6], "unit_cost": [2.0, 1.0]}
+        ),
+        stock_levels=pd.DataFrame({"snapshot_date": ["2011-11-07"] * 2, "stock_code": skus, "on_hand": [5, 2]}),
+    )
+    run1 = draft_purchase_orders(rec)
+    run2 = draft_purchase_orders(rec, existing_drafts=run1)
+    assert len(run1) == len(run2) == 2
+    assert run2["draft_id"].is_unique
+    pd.testing.assert_frame_equal(run1, run2)

@@ -1,6 +1,7 @@
 ﻿from __future__ import annotations
 
 import argparse
+import pandas as pd
 from pathlib import Path
 
 from invcopilot.features import detect_closed_weeks, origin_tiers, weekly_demand
@@ -87,7 +88,9 @@ def main() -> int:
         review_weeks=1,
         safety_stock_method="empirical_scaled",
     )
-    pos = draft_purchase_orders(recs)
+    out_po_path = args.out / "week2_draft_purchase_orders.csv"
+    existing_pos = pd.read_csv(out_po_path) if out_po_path.exists() else None
+    pos = draft_purchase_orders(recs, existing_drafts=existing_pos)
 
     print(f"=== WEEK 2 REORDER & DRAFT PO SUMMARY (SNAPSHOT: {snapshot_date}, SYNTHETIC ERP TABLES) ===")
     print(f"Total SKUs evaluated      : {len(recs)}")
