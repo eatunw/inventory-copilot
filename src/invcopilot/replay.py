@@ -84,6 +84,25 @@ def build_smooth_matrix(
     return smooth
 
 
+def stratified_sku_split(
+    weekly: pd.DataFrame,
+    ref_week_idx: int = 56,
+    seed: int = 42,
+) -> tuple[list[str], list[str]]:
+    """Split SKUs 50/50 stratified by origin-time ABC tier at `ref_week_idx`."""
+    rng = np.random.default_rng(seed)
+    tiers = origin_tiers(weekly, t=ref_week_idx, trailing_weeks=52).reindex(weekly.columns).fillna("C")
+    dev_skus: list[str] = []
+    holdout_skus: list[str] = []
+    for tier in ("A", "B", "C"):
+        t_skus = sorted(tiers.index[tiers == tier].tolist())
+        perm = rng.permutation(len(t_skus))
+        mid = len(t_skus) // 2
+        dev_skus.extend([t_skus[i] for i in perm[:mid]])
+        holdout_skus.extend([t_skus[i] for i in perm[mid:]])
+    return sorted(dev_skus), sorted(holdout_skus)
+
+
 def compute_segmented_capped_safety_stock(
     cal_residuals: pd.DataFrame,
     smooth_matrix: np.ndarray,
