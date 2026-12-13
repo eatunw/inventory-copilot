@@ -2,6 +2,9 @@
 
 # Inventory Copilot
 
+> **Data Disclosure:** Demand is real (UCI Online Retail II). Supplier terms, lead times, stock levels and costs are synthetic.
+
+
 Weekly demand forecasting, reorder logic, and purchase order drafting for e-commerce and
 distribution brands. Week 1 delivers fail-loud transaction validation, a Postgres/Supabase demand
 store, leak-free rolling-origin backtesting, and a global LightGBM forecaster.
@@ -106,7 +109,7 @@ python scripts/evaluate_models.py --input data/raw/online_retail_II.xlsx
   - Complete rolling origins (step 4 from `t=52` on the 104-week matrix ending `2011-11-28`): **13 origins** for horizons `1w£4w` (last origin `2011-11-07`) and **12 origins** for horizons `5w£7w` (last origin `2011-10-10`). Any incomplete window past `2011-12-04` is dropped, never zero-padded.
 - **Week 2 Safety Stock Pass Mark:**
   - Quantiles are calibrated strictly on backtest residuals (`actual - forecast`) whose target windows closed on or before the decision origin (avoiding double-counting bias).
-  - For a **95% target cycle service level** on origin-time **Tier A** SKUs, achieved empirical coverage must fall within **93.0%–97.0% at each individual horizon (`1w` through `7w`)**, not only pooled.
+  - For a **capped buffer-week target (actual delivered fill and stockout rates reported below)** on origin-time **Tier A** SKUs, achieved empirical coverage must fall within **93.0%–97.0% at each individual horizon (`1w` through `7w`)**, not only pooled.
   - Lead times in days convert to protection weeks via `ceil(lead_time_days / 7) + review_weeks` (e.g., 10 lead days + 1 review week = `2 + 1 = 3` protection weeks).
 
 ## Week 2 Results: Safety Stock Audit & Draft Purchase Orders
@@ -117,3 +120,9 @@ python scripts/evaluate_models.py --input data/raw/online_retail_II.xlsx
   - **2w£7w:** **90.1%–92.6%** coverage (`3.57w` to `10.74w` avg SS) — **FAIL** (undercoverage during summer-to-autumn demand ramp). Draft PO lines with `protection_weeks > 1` carry an explicit `UNVERIFIED_ABOVE_1W` warning.
 - **Equal-Average-Stock Benchmark (Client Pitch):** At identical average safety stock (`6.33w` pooled across `1w£7w`), empirical scaled quantiles deliver **+1.3 percentage points** higher coverage than the textbook parametric normal formula (`91.8%` vs. `90.5%`) on this retail dataset.
 - **Human-in-the-Loop PO Governance (`reorder.py`):** All generated purchase orders are marked `DRAFT_REQUIRES_HUMAN_APPROVAL`, round positive order quantities up to supplier `moq`, label Tier B orders `LOW_CONFIDENCE_MA4`, and manage Tier C via a deterministic min/max rule.
+
+## Dataset Attribution & License
+
+- **Dataset:** Daqing Chen (2012), *Online Retail II* [Dataset], UCI Machine Learning Repository (`DOI: 10.24432/C5CG6D`), licensed under **Creative Commons Attribution 4.0 International (CC BY 4.0)**.
+- **Repository Scope:** Raw spreadsheet files (`data/raw/online_retail_II.xlsx`) are gitignored and not committed to this repository; download the dataset directly from UCI to reproduce.
+- **Synthetic ERP Terms:** All supplier lead times, MOQs, unit costs, and starting stock snapshots (`src/invcopilot/synthetic.py`) are synthetic (`is_synthetic=True`).
