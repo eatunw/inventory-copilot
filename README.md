@@ -1,3 +1,5 @@
+[![CI](https://github.com/eatunw/inventory-copilot/actions/workflows/ci.yml/badge.svg)](https://github.com/eatunw/inventory-copilot/actions/workflows/ci.yml)
+
 # Inventory Copilot
 
 Weekly demand forecasting, reorder logic, and purchase order drafting for e-commerce and

@@ -1,4 +1,4 @@
-﻿"""Weekly inventory policy replay simulator over real demand and synthetic ERP terms."""
+﻿"""Weekly inventory policy replay simulator with frontier sweeps, cap-binding telemetry, and SKU subset splits."""
 from __future__ import annotations
 
 import math
@@ -20,6 +20,9 @@ from invcopilot.safety_stock import (
 @dataclass
 class ReplayMetrics:
     policy_name: str
+    knob_label: str
+    seed: int
+    sku_subset: str
     weeks_simulated: int
     total_demand_units: float
     total_shipped_units: float
@@ -31,11 +34,18 @@ class ReplayMetrics:
     total_po_lines: int
     total_ordered_units: int
     total_po_spend_gbp: float
+    cap_bind_pct_all: float
+    cap_bind_pct_smooth: float
+    cap_bind_pct_intermittent: float
 
     def to_dict(self) -> dict[str, object]:
         return {
             "policy": self.policy_name,
+            "knob": self.knob_label,
+            "seed": self.seed,
+            "subset": self.sku_subset,
             "weeks": self.weeks_simulated,
+            "total_demand_units": round(self.total_demand_units, 1),
             "fill_rate_pct": round(self.unit_fill_rate * 100.0, 2),
             "stockout_sku_weeks": self.sku_week_stockouts,
             "stockout_rate_pct": round(self.stockout_week_rate * 100.0, 2),
@@ -43,10 +53,18 @@ class ReplayMetrics:
             "total_po_lines": self.total_po_lines,
             "total_ordered_units": self.total_ordered_units,
             "total_po_spend_gbp": round(self.total_po_spend_gbp, 2),
+            "cap_bind_pct_all": round(self.cap_bind_pct_all, 2),
+            "cap_bind_pct_smooth": round(self.cap_bind_pct_smooth, 2),
+            "cap_bind_pct_intermittent": round(self.cap_bind_pct_intermittent, 2),
         }
 
 
-def build_smooth_matrix(weekly: pd.DataFrame, is_closed: pd.Series, window: int = 26, threshold: float = 0.30) -> np.ndarray:
+def build_smooth_matrix(
+    weekly: pd.DataFrame,
+    is_closed: pd.Series,
+    window: int = 26,
+    threshold: float = 0.30,
+) -> np.ndarray:
     """Precompute boolean matrix [t, sku_idx] where trailing open zero-week share <= threshold."""
     values = weekly.to_numpy(dtype=float)
     closed_arr = is_closed.to_numpy(dtype=bool)
@@ -58,6 +76,25 @@ def build_smooth_matrix(weekly: pd.DataFrame, is_closed: pd.Series, window: int 
             sl = oh[-window:]
             smooth[t] = (sl == 0).mean(axis=0) <= threshold
     return smooth
+
+
+def stratified_sku_split(
+    weekly: pd.DataFrame,
+    ref_week_idx: int = 56,
+    seed: int = 42,
+) -> tuple[list[str], list[str]]:
+    """Split SKUs 50/50 stratified by origin-time ABC tier at `ref_week_idx`."""
+    rng = np.random.default_rng(seed)
+    tiers = origin_tiers(weekly, t=ref_week_idx, trailing_weeks=52).reindex(weekly.columns).fillna("C")
+    dev_skus: list[str] = []
+    holdout_skus: list[str] = []
+    for tier in ("A", "B", "C"):
+        t_skus = sorted(tiers.index[tiers == tier].tolist())
+        perm = rng.permutation(len(t_skus))
+        mid = len(t_skus) // 2
+        dev_skus.extend([t_skus[i] for i in perm[:mid]])
+        holdout_skus.extend([t_skus[i] for i in perm[mid:]])
+    return sorted(dev_skus), sorted(holdout_skus)
 
 
 def compute_segmented_capped_safety_stock(
@@ -73,13 +110,17 @@ def compute_segmented_capped_safety_stock(
     service_level: float = 0.95,
     min_scale: float = 2.0,
     max_ss_weeks: float = 6.0,
-) -> dict[int, np.ndarray]:
-    """Segment SKUs by demand intermittency (zero_week_share <= 0.30 vs > 0.30) and cap SS at max_ss_weeks."""
-    smooth_mask = smooth_matrix[decision_origin]
+) -> tuple[dict[int, np.ndarray], dict[int, np.ndarray], np.ndarray]:
+    """Segment SKUs by intermittency (zero_week_share <= 0.30 vs > 0.30) and cap SS at max_ss_weeks.
+
+    Returns (ss_by_h, capped_mask_by_h, smooth_mask).
+    """
+    max_t = smooth_matrix.shape[0] - 1
+    smooth_mask = smooth_matrix[min(max(decision_origin, 0), max_t)]
     closed_cal = cal_residuals.loc[cal_residuals["window_end"] <= decision_origin]
 
     if not closed_cal.empty:
-        cal_origins = closed_cal["cal_origin"].to_numpy(dtype=int)
+        cal_origins = np.clip(closed_cal["cal_origin"].to_numpy(dtype=int), 0, max_t)
         cal_sku_idx = closed_cal["sku"].map(sku_to_idx).fillna(-1).to_numpy(dtype=int)
         valid_idx = cal_sku_idx >= 0
         is_smooth_cal = np.zeros(len(closed_cal), dtype=bool)
@@ -96,13 +137,16 @@ def compute_segmented_capped_safety_stock(
         re_scaled = np.array([], dtype=float)
 
     tier_arr = tiers_at_origin.reindex(skus).to_numpy()
-    sku_scale = np.maximum(np.asarray(trailing_mean_at_origin, dtype=float), min_scale)
-    ss_cap = max_ss_weeks * np.asarray(trailing_mean_at_origin, dtype=float)
+    tr_mean_arr = np.asarray(trailing_mean_at_origin, dtype=float)
+    sku_scale = np.maximum(tr_mean_arr, min_scale)
+    ss_cap = max_ss_weeks * np.maximum(tr_mean_arr, 0.0)
 
     ss_by_h: dict[int, np.ndarray] = {}
+    capped_by_h: dict[int, np.ndarray] = {}
     for h in horizons:
         h_mask = cal_h == h
         ss_h = np.zeros(len(skus), dtype=float)
+        cap_h = np.zeros(len(skus), dtype=bool)
         for tier in ("A", "B", "C"):
             t_mask = h_mask & (cal_tier == tier)
             for smooth_flag in (True, False):
@@ -114,9 +158,44 @@ def compute_segmented_capped_safety_stock(
                     errs = re_scaled[t_mask]
                 q_val = float(np.quantile(errs, service_level)) if len(errs) > 0 else 0.0
                 raw_ss = np.maximum(0.0, q_val * sku_scale[mask])
+                cap_h[mask] = (raw_ss > ss_cap[mask] + 1e-9) & (ss_cap[mask] > 0.0)
                 ss_h[mask] = np.minimum(raw_ss, ss_cap[mask])
         ss_by_h[h] = ss_h
-    return ss_by_h
+        capped_by_h[h] = cap_h
+    return ss_by_h, capped_by_h, smooth_mask
+
+
+def precompute_lgb_cache(
+    weekly: pd.DataFrame,
+    is_closed: pd.Series,
+    *,
+    start_week_idx: int = 56,
+    end_week_idx: int = 100,
+    retrain_every: int = 4,
+    horizons: tuple[int, ...] = (1, 2, 3, 4, 5, 6, 7),
+) -> dict[int, dict[int, np.ndarray]]:
+    """Precompute periodic LightGBM forecasts across all SKUs once so multi-seed / frontier sweeps are fast."""
+    values = weekly.to_numpy(dtype=float)
+    closed_arr = is_closed.to_numpy(dtype=bool)
+    h_list = list(horizons)
+    cache: dict[int, dict[int, np.ndarray]] = {}
+    last_fit = -999
+    last_preds: dict[int, np.ndarray] | None = None
+    for t in range(start_week_idx, end_week_idx + 1):
+        decision_t = t + 1
+        if last_preds is None or (decision_t - last_fit) >= retrain_every:
+            last_preds = fit_predict(
+                values,
+                closed_arr,
+                origin=decision_t,
+                train_horizons=h_list,
+                predict_horizons=h_list,
+                objective="tweedie",
+                week_index=weekly.index,
+            )
+            last_fit = decision_t
+        cache[decision_t] = last_preds
+    return cache
 
 
 def run_policy_replay(
@@ -127,17 +206,40 @@ def run_policy_replay(
     *,
     start_week_idx: int = 56,
     end_week_idx: int = 100,
-    policy_mode: str = "copilot_v1_current",
+    policy_mode: str = "copilot_v2_frozen",
+    knob_value: float | None = None,
     cal_df: pd.DataFrame | None = None,
+    lgb_cache: dict[int, dict[int, np.ndarray]] | None = None,
+    smooth_matrix: np.ndarray | None = None,
+    eval_skus: list[str] | None = None,
+    subset_label: str = "all",
+    seed: int = 42,
     retrain_every: int = 4,
 ) -> ReplayMetrics:
     """Replay weekly ordering and lost-sales fulfillment from `start_week_idx` through `end_week_idx`."""
-    skus = list(weekly.columns)
+    all_skus = list(weekly.columns)
+    all_sku_to_idx = {s: i for i, s in enumerate(all_skus)}
+
+    if eval_skus is None:
+        skus = all_skus
+        col_indices = np.arange(len(all_skus), dtype=int)
+    else:
+        skus = [s for s in eval_skus if s in all_sku_to_idx]
+        col_indices = np.array([all_sku_to_idx[s] for s in skus], dtype=int)
+
     n_skus = len(skus)
-    sku_to_idx = {s: i for i, s in enumerate(skus)}
-    values = weekly.to_numpy(dtype=float)
+    values = weekly.to_numpy(dtype=float)[:, col_indices]
     closed_arr = is_closed.to_numpy(dtype=bool)
-    smooth_matrix = build_smooth_matrix(weekly, is_closed) if policy_mode == "copilot_v2_preview" else np.empty((0, 0), dtype=bool)
+
+    if smooth_matrix is None and policy_mode == "copilot_v2_frozen":
+        full_sm = build_smooth_matrix(weekly, is_closed)
+        sm_sub = full_sm[:, col_indices]
+    elif smooth_matrix is not None:
+        sm_sub = smooth_matrix[:, col_indices]
+    else:
+        sm_sub = np.empty((0, 0), dtype=bool)
+
+    sub_sku_to_idx = {s: i for i, s in enumerate(skus)}
 
     terms = supplier_terms.drop_duplicates(subset=["stock_code"], keep="last").set_index("stock_code").reindex(skus)
     init_stk = initial_stock_levels.drop_duplicates(subset=["stock_code"], keep="last").set_index("stock_code").reindex(skus)
@@ -152,7 +254,7 @@ def run_policy_replay(
     pipeline: list[tuple[int, int, int]] = []
 
     horizons = [1, 2, 3, 4, 5, 6, 7]
-    cached_lgb: dict[int, np.ndarray] | None = None
+    local_lgb: dict[int, np.ndarray] | None = None
     last_fit_week = -999
 
     total_demand = 0.0
@@ -165,6 +267,13 @@ def run_policy_replay(
     total_ordered_units = 0
     total_po_spend = 0.0
     sim_weeks = 0
+
+    cap_eval_all = 0
+    cap_hit_all = 0
+    cap_eval_smooth = 0
+    cap_hit_smooth = 0
+    cap_eval_interm = 0
+    cap_hit_interm = 0
 
     for t in range(start_week_idx, end_week_idx + 1):
         # 1. Receive POs arriving on or before week t
@@ -201,32 +310,42 @@ def run_policy_replay(
         decision_t = t + 1
         tr_mean, _ = trailing_open_stats(values, closed_arr, t=decision_t, window=13)
         ma4_rate, _ = trailing_open_stats(values, closed_arr, t=decision_t, window=4)
-        tiers = origin_tiers(weekly, t=decision_t, trailing_weeks=52).reindex(skus).fillna("C")
+        tiers = origin_tiers(weekly.iloc[:, col_indices], t=decision_t, trailing_weeks=52).reindex(skus).fillna("C")
 
-        if policy_mode == "naive_2w_rop":
-            rop = 2.0 * tr_mean
+        if policy_mode == "naive_rop":
+            mult = float(knob_value) if knob_value is not None else 2.0
+            knob_lbl = f"{mult:.1f}w_rop"
+            rop = mult * tr_mean
             raw_qty = np.where(net_inv < rop, np.maximum(0.0, rop - net_inv), 0.0)
             order_qty = np.array([round_up_to_moq(raw_qty[i], int(moqs[i])) for i in range(n_skus)], dtype=int)
         elif policy_mode == "ma13_flat_buffer":
-            order_up_to = (prot_weeks + 1.0) * tr_mean
+            buf_w = float(knob_value) if knob_value is not None else 1.0
+            knob_lbl = f"+{buf_w:.1f}w_buf"
+            order_up_to = (prot_weeks + buf_w) * tr_mean
             raw_qty = np.where(net_inv <= order_up_to, np.maximum(0.0, order_up_to - net_inv), 0.0)
             order_qty = np.array([round_up_to_moq(raw_qty[i], int(moqs[i])) for i in range(n_skus)], dtype=int)
-        elif policy_mode in {"copilot_v1_current", "copilot_v2_preview"}:
-            if cached_lgb is None or (decision_t - last_fit_week) >= retrain_every:
-                cached_lgb = fit_predict(
-                    values,
-                    closed_arr,
-                    origin=decision_t,
-                    train_horizons=horizons,
-                    predict_horizons=horizons,
-                    objective="tweedie",
-                    week_index=weekly.index,
-                )
-                last_fit_week = decision_t
+        elif policy_mode in {"copilot_v1_current", "copilot_v2_frozen"}:
+            sl = float(knob_value) if knob_value is not None else 0.95
+            knob_lbl = f"sl={sl:.2f}"
+            if lgb_cache is not None and decision_t in lgb_cache:
+                preds_t = {h: lgb_cache[decision_t][h][col_indices] for h in horizons}
+            else:
+                if local_lgb is None or (decision_t - last_fit_week) >= retrain_every:
+                    local_lgb = fit_predict(
+                        values,
+                        closed_arr,
+                        origin=decision_t,
+                        train_horizons=horizons,
+                        predict_horizons=horizons,
+                        objective="tweedie",
+                        week_index=weekly.index,
+                    )
+                    last_fit_week = decision_t
+                preds_t = local_lgb
 
             tier_arr = tiers.to_numpy()
             fcsts_by_h = {
-                h: np.where(tier_arr == "A", cached_lgb[h], ma4_rate * float(h))
+                h: np.where(tier_arr == "A", preds_t[h], ma4_rate * float(h))
                 for h in horizons
             }
             assert cal_df is not None, "cal_df required for copilot policies"
@@ -238,22 +357,34 @@ def run_policy_replay(
                     trailing_mean_at_origin=tr_mean,
                     skus=skus,
                     horizons=horizons,
-                    service_level=0.95,
+                    service_level=sl,
                 )
             else:
-                ss_by_h = compute_segmented_capped_safety_stock(
+                ss_by_h, capped_by_h, smooth_mask = compute_segmented_capped_safety_stock(
                     cal_df,
-                    smooth_matrix,
-                    sku_to_idx,
+                    sm_sub,
+                    sub_sku_to_idx,
                     decision_origin=decision_t,
                     tiers_at_origin=tiers,
                     trailing_mean_at_origin=tr_mean,
                     skus=skus,
                     horizons=horizons,
-                    service_level=0.95,
+                    service_level=sl,
                     min_scale=2.0,
                     max_ss_weeks=6.0,
                 )
+                active_ab = (tier_arr != "C") & (tr_mean > 0)
+                for i in np.where(active_ab)[0]:
+                    h_i = int(prot_weeks[i])
+                    is_cap = bool(capped_by_h[h_i][i])
+                    cap_eval_all += 1
+                    cap_hit_all += int(is_cap)
+                    if smooth_mask[i]:
+                        cap_eval_smooth += 1
+                        cap_hit_smooth += int(is_cap)
+                    else:
+                        cap_eval_interm += 1
+                        cap_hit_interm += int(is_cap)
 
             stock_df = pd.DataFrame({"stock_code": skus, "on_hand": on_hand.astype(int)})
             on_order_map = {skus[i]: int(on_order[i]) for i in range(n_skus) if on_order[i] > 0}
@@ -286,6 +417,9 @@ def run_policy_replay(
     stockout_rate = (stockout_sku_weeks / active_sku_weeks) if active_sku_weeks > 0 else 0.0
     return ReplayMetrics(
         policy_name=policy_mode,
+        knob_label=knob_lbl,
+        seed=seed,
+        sku_subset=subset_label,
         weeks_simulated=sim_weeks,
         total_demand_units=total_demand,
         total_shipped_units=total_shipped,
@@ -297,4 +431,7 @@ def run_policy_replay(
         total_po_lines=total_po_lines,
         total_ordered_units=total_ordered_units,
         total_po_spend_gbp=total_po_spend,
+        cap_bind_pct_all=(100.0 * cap_hit_all / cap_eval_all) if cap_eval_all > 0 else 0.0,
+        cap_bind_pct_smooth=(100.0 * cap_hit_smooth / cap_eval_smooth) if cap_eval_smooth > 0 else 0.0,
+        cap_bind_pct_intermittent=(100.0 * cap_hit_interm / cap_eval_interm) if cap_eval_interm > 0 else 0.0,
     )
