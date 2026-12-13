@@ -245,7 +245,7 @@ def main() -> None:
         "reviewer",
         "reviewed_at_utc",
     ]
-    st.dataframe(filtered[display_cols], use_container_width=True, hide_index=True)
+    st.dataframe(filtered[display_cols], width="stretch", hide_index=True)
 
     # Single-SKU inspection & Approve / Reject controls
     st.divider()
@@ -292,7 +292,7 @@ def main() -> None:
     if audit_df.empty:
         st.info("No approval or rejection actions recorded yet. Approve or reject a draft PO line above to log an audit event.")
     else:
-        st.dataframe(audit_df, use_container_width=True, hide_index=True)
+        st.dataframe(audit_df, width="stretch", hide_index=True)
 
 
 if __name__ == "__main__":
