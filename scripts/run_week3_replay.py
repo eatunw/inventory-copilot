@@ -1,4 +1,4 @@
-﻿"""Monday Week 3 Diagnostics: Matched-Stock Frontier (1..10w Naive, MA13, Copilot, Oracle), Tier A Frontier, & PO Ablations."""
+﻿"""Week 3 Warm-Up-Free Replay (Weeks 7..45), Percentage-Point Oracle Gaps, & Intermittent-SKU Rule Comparison."""
 from __future__ import annotations
 
 import argparse
@@ -20,8 +20,8 @@ from invcopilot.synthetic import make_synthetic_stock_levels, make_synthetic_sup
 from invcopilot.validate import clean_sales
 
 
-def compute_oracle_gap_closure(df_sub: pd.DataFrame) -> pd.DataFrame:
-    """At each Copilot stock level, linearly interpolate MA13 and Oracle fill rates and compute gap fraction closed."""
+def compute_oracle_pp_gaps(df_sub: pd.DataFrame) -> pd.DataFrame:
+    """Report matched-stock gaps directly in percentage points (pp) after warm-up exclusion."""
     ma = df_sub[df_sub["policy"] == "ma13_flat_buffer"].sort_values("avg_stock_value_gbp")
     ora = df_sub[df_sub["policy"] == "oracle_perfect_fcst"].sort_values("avg_stock_value_gbp")
     cop = df_sub[df_sub["policy"] == "copilot_v2_frozen"].sort_values("avg_stock_value_gbp")
@@ -32,8 +32,6 @@ def compute_oracle_gap_closure(df_sub: pd.DataFrame) -> pd.DataFrame:
         cop_fill = float(r["fill_rate_pct"])
         ma_fill = float(np.interp(stk, ma["avg_stock_value_gbp"], ma["fill_rate_pct"]))
         ora_fill = float(np.interp(stk, ora["avg_stock_value_gbp"], ora["fill_rate_pct"]))
-        gap = ora_fill - ma_fill
-        closed_frac = ((cop_fill - ma_fill) / gap) if abs(gap) > 1e-6 else 0.0
         rows.append(
             {
                 "copilot_knob": r["knob"],
@@ -41,9 +39,8 @@ def compute_oracle_gap_closure(df_sub: pd.DataFrame) -> pd.DataFrame:
                 "ma13_interp_fill_pct": round(ma_fill, 2),
                 "copilot_fill_pct": round(cop_fill, 2),
                 "oracle_interp_fill_pct": round(ora_fill, 2),
-                "oracle_minus_ma13_pp": round(gap, 2),
-                "copilot_minus_ma13_pp": round(cop_fill - ma_fill, 2),
-                "oracle_gap_closed_pct": round(closed_frac * 100.0, 1),
+                "copilot_vs_ma13_pp": round(cop_fill - ma_fill, 2),
+                "oracle_vs_ma13_pp": round(ora_fill - ma_fill, 2),
             }
         )
     return pd.DataFrame(rows)
@@ -52,9 +49,9 @@ def compute_oracle_gap_closure(df_sub: pd.DataFrame) -> pd.DataFrame:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--input", type=Path, default=Path("data/raw/online_retail_II.xlsx"))
-    parser.add_argument("--start-week", type=int, default=56, help="56 = 2011-01-03")
-    parser.add_argument("--end-week", type=int, default=100, help="100 = 2011-11-07")
-    parser.add_argument("--n-seeds", type=int, default=10)
+    parser.add_argument("--start-week", type=int, default=56)
+    parser.add_argument("--end-week", type=int, default=100)
+    parser.add_argument("--warmup-weeks", type=int, default=6, help="Skip first N open weeks so initial stock washes out")
     parser.add_argument("--out-dir", type=Path, default=Path("reports"))
     args = parser.parse_args()
 
@@ -82,223 +79,126 @@ def main() -> int:
         retrain_every=4,
     )
     smooth_matrix = build_smooth_matrix(weekly, closed)
-
     sup_42 = make_synthetic_supplier_terms(weekly, clean_sales_df=clean, seed=42)
     stk_42 = make_synthetic_stock_levels(weekly, snapshot_week_idx=args.start_week, seed=42)
 
-    # --- 1. ALL-SKUs MATCHED-STOCK FRONTIER (1..10w NAIVE, MA13, COPILOT, ORACLE; UNIFIED 1w MA13 DEADBAND) ---
+    # --- 1. WARM-UP-FREE ALL-SKUs FRONTIER (WEEKS 7..45) ---
     all_specs = [
-        ("naive_rop", [2.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0]),
+        ("naive_rop", [4.0, 6.0, 8.0, 10.0]),
         ("ma13_flat_buffer", [0.0, 1.0, 2.0, 3.0, 4.0]),
-        ("copilot_v2_frozen", [0.70, 0.80, 0.85, 0.90, 0.95]),
-        ("oracle_perfect_fcst", [0.00, 0.70, 0.80, 0.90, 0.95]),
+        ("copilot_v2_frozen", [0.70, 0.80, 0.90, 0.95]),
+        ("oracle_perfect_fcst", [0.00, 0.80, 0.95]),
     ]
-    all_rows = []
-    for pol, knobs in all_specs:
-        for k in knobs:
-            m = run_policy_replay(
-                weekly,
-                closed,
-                sup_42,
-                stk_42,
-                start_week_idx=args.start_week,
-                end_week_idx=args.end_week,
-                policy_mode=pol,
-                knob_value=k,
-                order_cycle_weeks=1.0,
-                cal_df=cal_df,
-                lgb_cache=lgb_cache,
-                smooth_matrix=smooth_matrix,
-                subset_label="all_skus",
-                seed=42,
-            )
-            all_rows.append(m.to_dict())
-
-    df_all = pd.DataFrame(all_rows)
-    df_all.to_csv(args.out_dir / "week3_matched_frontier_all.csv", index=False)
-    print("\n=== 1. ALL-SKUs FRONTIER (UNIFIED ROP + 1w MA13 DEADBAND, SEED 42) ===")
-    print(
-        df_all[
-            [
-                "policy",
-                "knob",
-                "avg_stock_value_gbp",
-                "fill_rate_pct",
-                "stockout_rate_pct",
-                "stockout_smooth_pct",
-                "stockout_interm_pct",
-                "total_po_lines",
-                "cap_bind_pct_all",
-            ]
-        ].to_string(index=False)
-    )
-
-    gap_all = compute_oracle_gap_closure(df_all)
-    gap_all.to_csv(args.out_dir / "week3_oracle_gap_all.csv", index=False)
-    print("\n=== 1B. ALL-SKUs ORACLE GAP CLOSURE AT MATCHED STOCK ===")
-    print(gap_all.to_string(index=False))
-
-    # --- 2. ORIGIN-TIME TIER A ISOLATED FRONTIER (WHERE LIGHTGBM RUNS) ---
-    tiers_start = origin_tiers(weekly, t=args.start_week, trailing_weeks=52).reindex(weekly.columns).fillna("C")
-    tier_a_skus = sorted(tiers_start.index[tiers_start == "A"].tolist())
-    tier_a_specs = [
-        ("naive_rop", [5.0, 6.0, 7.0, 8.0, 9.0, 10.0]),
-        ("ma13_flat_buffer", [0.0, 1.0, 2.0, 3.0, 4.0]),
-        ("copilot_v2_frozen", [0.70, 0.80, 0.85, 0.90, 0.95]),
-        ("oracle_perfect_fcst", [0.00, 0.70, 0.85, 0.95]),
-    ]
-    ta_rows = []
-    for pol, knobs in tier_a_specs:
-        for k in knobs:
-            m = run_policy_replay(
-                weekly,
-                closed,
-                sup_42,
-                stk_42,
-                start_week_idx=args.start_week,
-                end_week_idx=args.end_week,
-                policy_mode=pol,
-                knob_value=k,
-                order_cycle_weeks=1.0,
-                cal_df=cal_df,
-                lgb_cache=lgb_cache,
-                smooth_matrix=smooth_matrix,
-                eval_skus=tier_a_skus,
-                subset_label=f"tier_a_n{len(tier_a_skus)}",
-                seed=42,
-            )
-            ta_rows.append(m.to_dict())
-
-    df_ta = pd.DataFrame(ta_rows)
-    df_ta.to_csv(args.out_dir / "week3_tier_a_frontier.csv", index=False)
-    print(f"\n=== 2. ORIGIN-TIME TIER A FRONTIER (n={len(tier_a_skus)} SKUs, LIGHTGBM ACTIVE, SEED 42) ===")
-    print(
-        df_ta[
-            [
-                "policy",
-                "knob",
-                "avg_stock_value_gbp",
-                "fill_rate_pct",
-                "stockout_rate_pct",
-                "stockout_smooth_pct",
-                "stockout_interm_pct",
-                "total_po_lines",
-                "cap_bind_pct_all",
-            ]
-        ].to_string(index=False)
-    )
-
-    gap_ta = compute_oracle_gap_closure(df_ta)
-    gap_ta.to_csv(args.out_dir / "week3_oracle_gap_tier_a.csv", index=False)
-    print("\n=== 2B. TIER A ONLY ORACLE GAP CLOSURE AT MATCHED STOCK ===")
-    print(gap_ta.to_string(index=False))
-
-    # --- 3. TWO PO-LINE ABLATIONS (TRIGGER SWAP & FORECAST SWAP) WITH SEGMENT STOCKOUTS ---
-    ablation_specs = [
-        # Ablation A: Swap trigger deadband only (0.0w dip vs 1.0w MA13 deadband)
-        ("ablation_A_trigger_swap", "ma13_flat_buffer", 2.0, 0.0),
-        ("ablation_A_trigger_swap", "ma13_flat_buffer", 2.0, 1.0),
-        ("ablation_A_trigger_swap", "copilot_v2_frozen", 0.90, 0.0),
-        ("ablation_A_trigger_swap", "copilot_v2_frozen", 0.90, 1.0),
-        # Ablation B: Swap forecast only under fixed 1.0w MA13 deadband & fixed v2 safety stock
-        ("ablation_B_forecast_swap", "copilot_v2_frozen", 0.90, 1.0),
-        ("ablation_B_forecast_swap", "copilot_v2_ma13_bc", 0.90, 1.0),
-        ("ablation_B_forecast_swap", "copilot_v2_all_ma13", 0.90, 1.0),
-    ]
-    ab_rows = []
-    for ab_name, pol, k, db_w in ablation_specs:
-        m = run_policy_replay(
+    all_rows = [
+        run_policy_replay(
             weekly,
             closed,
             sup_42,
             stk_42,
             start_week_idx=args.start_week,
             end_week_idx=args.end_week,
+            warmup_open_weeks=args.warmup_weeks,
             policy_mode=pol,
             knob_value=k,
-            order_cycle_weeks=db_w,
             cal_df=cal_df,
             lgb_cache=lgb_cache,
             smooth_matrix=smooth_matrix,
-            subset_label=ab_name,
+            subset_label="all_skus_w7_45",
             seed=42,
-        )
-        ab_rows.append(m.to_dict())
+        ).to_dict()
+        for pol, knobs in all_specs
+        for k in knobs
+    ]
+    df_all = pd.DataFrame(all_rows)
+    df_all.to_csv(args.out_dir / "week3_warmup_free_all.csv", index=False)
+    print(f"\n=== 1. ALL-SKUs FRONTIER (SCORED OPEN WEEKS {args.warmup_weeks + 1}..45, SEED 42) ===")
+    print(df_all[["policy", "knob", "weeks", "avg_stock_value_gbp", "fill_rate_pct", "stockout_smooth_pct", "stockout_interm_pct", "total_po_lines"]].to_string(index=False))
 
-    df_ab = pd.DataFrame(ab_rows)
-    df_ab.to_csv(args.out_dir / "week3_po_line_ablations.csv", index=False)
-    print("\n=== 3. PO-LINE ABLATIONS (TRIGGER SWAP & FORECAST SWAP, WITH SEGMENT STOCKOUTS) ===")
-    print(
-        df_ab[
-            [
-                "subset",
-                "policy",
-                "knob",
-                "deadband_w",
-                "avg_stock_value_gbp",
-                "fill_rate_pct",
-                "stockout_rate_pct",
-                "stockout_smooth_pct",
-                "stockout_interm_pct",
-                "total_po_lines",
-            ]
-        ].to_string(index=False)
-    )
+    pp_all = compute_oracle_pp_gaps(df_all)
+    print("\n=== 1B. ALL-SKUs PERCENTAGE-POINT GAPS (WEEKS 7..45) ===")
+    print(pp_all.to_string(index=False))
 
-    # --- 4. 10-SEED MATCHED-STOCK SUMMARY (UNIFIED 1w MA13 DEADBAND) ---
-    seeds = list(range(42, 42 + args.n_seeds))
-    seed_rows = []
-    for s in seeds:
-        sup_s = make_synthetic_supplier_terms(weekly, clean_sales_df=clean, seed=s)
-        stk_s = make_synthetic_stock_levels(weekly, snapshot_week_idx=args.start_week, seed=s)
-        for pol, k in [
-            ("naive_rop", 6.0),
-            ("naive_rop", 8.0),
-            ("ma13_flat_buffer", 1.0),
-            ("ma13_flat_buffer", 3.0),
-            ("copilot_v2_frozen", 0.70),
-            ("copilot_v2_frozen", 0.90),
-            ("oracle_perfect_fcst", 0.00),
-            ("oracle_perfect_fcst", 0.90),
-        ]:
+    # --- 2. WARM-UP-FREE TIER A FRONTIER (WEEKS 7..45) ---
+    tiers_start = origin_tiers(weekly, t=args.start_week, trailing_weeks=52).reindex(weekly.columns).fillna("C")
+    tier_a_skus = sorted(tiers_start.index[tiers_start == "A"].tolist())
+    ta_specs = [
+        ("ma13_flat_buffer", [0.0, 1.0, 2.0, 3.0, 4.0]),
+        ("copilot_v2_frozen", [0.70, 0.80, 0.90, 0.95]),
+        ("oracle_perfect_fcst", [0.00, 0.80, 0.95]),
+    ]
+    ta_rows = [
+        run_policy_replay(
+            weekly,
+            closed,
+            sup_42,
+            stk_42,
+            start_week_idx=args.start_week,
+            end_week_idx=args.end_week,
+            warmup_open_weeks=args.warmup_weeks,
+            policy_mode=pol,
+            knob_value=k,
+            cal_df=cal_df,
+            lgb_cache=lgb_cache,
+            smooth_matrix=smooth_matrix,
+            eval_skus=tier_a_skus,
+            subset_label=f"tier_a_w7_45",
+            seed=42,
+        ).to_dict()
+        for pol, knobs in ta_specs
+        for k in knobs
+    ]
+    df_ta = pd.DataFrame(ta_rows)
+    df_ta.to_csv(args.out_dir / "week3_warmup_free_tier_a.csv", index=False)
+    print(f"\n=== 2. TIER A FRONTIER (n={len(tier_a_skus)}, SCORED OPEN WEEKS {args.warmup_weeks + 1}..45, SEED 42) ===")
+    print(df_ta[["policy", "knob", "weeks", "avg_stock_value_gbp", "fill_rate_pct", "stockout_smooth_pct", "stockout_interm_pct", "total_po_lines"]].to_string(index=False))
+
+    pp_ta = compute_oracle_pp_gaps(df_ta)
+    print("\n=== 2B. TIER A PERCENTAGE-POINT GAPS (WEEKS 7..45) ===")
+    print(pp_ta.to_string(index=False))
+
+    # --- 3. INTERMITTENT-SKU RULE COMPARISON (STANDARD vs NO-REORDER FLAG vs MIN/MAX LUMPY) ---
+    interm_rows = []
+    for pol, k in [("ma13_flat_buffer", 2.0), ("copilot_v2_frozen", 0.90)]:
+        for imode in ["standard", "no_reorder_flag", "min_max_lumpy"]:
             m = run_policy_replay(
                 weekly,
                 closed,
-                sup_s,
-                stk_s,
+                sup_42,
+                stk_42,
                 start_week_idx=args.start_week,
                 end_week_idx=args.end_week,
+                warmup_open_weeks=args.warmup_weeks,
                 policy_mode=pol,
                 knob_value=k,
-                order_cycle_weeks=1.0,
+                intermittent_mode=imode,
                 cal_df=cal_df,
                 lgb_cache=lgb_cache,
                 smooth_matrix=smooth_matrix,
-                subset_label="all_skus",
-                seed=s,
+                subset_label="intermittent_rule_test",
+                seed=42,
             )
-            seed_rows.append(m.to_dict())
+            interm_rows.append(m.to_dict())
 
-    df_seeds = pd.DataFrame(seed_rows)
-    df_seeds.to_csv(args.out_dir / "week3_multiseed_matched_runs.csv", index=False)
-    summary = (
-        df_seeds.groupby(["policy", "knob"], as_index=False)
-        .agg(
-            seeds=("seed", "count"),
-            stock_val_mean=("avg_stock_value_gbp", "mean"),
-            fill_mean=("fill_rate_pct", "mean"),
-            fill_min=("fill_rate_pct", "min"),
-            fill_max=("fill_rate_pct", "max"),
-            stockout_smooth_mean=("stockout_smooth_pct", "mean"),
-            stockout_interm_mean=("stockout_interm_pct", "mean"),
-            po_lines_mean=("total_po_lines", "mean"),
-        )
-        .round(2)
-        .sort_values("stock_val_mean")
+    df_interm = pd.DataFrame(interm_rows)
+    df_interm.to_csv(args.out_dir / "week3_intermittent_rules.csv", index=False)
+    print("\n=== 3. INTERMITTENT-SKU RULE COMPARISON (SCORED OPEN WEEKS 7..45, SEED 42) ===")
+    print(
+        df_interm[
+            [
+                "policy",
+                "knob",
+                "interm_rule",
+                "avg_stock_value_gbp",
+                "avg_stock_interm_gbp",
+                "fill_rate_pct",
+                "stockout_smooth_pct",
+                "stockout_interm_pct",
+                "total_po_lines",
+                "po_lines_interm",
+                "dead_stock_flags",
+            ]
+        ].to_string(index=False)
     )
-    summary.to_csv(args.out_dir / "week3_multiseed_matched_summary.csv", index=False)
-    print(f"\n=== 4. {args.n_seeds}-SEED MATCHED-STOCK SUMMARY (UNIFIED 1w MA13 DEADBAND, SEEDS {seeds[0]}..{seeds[-1]}) ===")
-    print(summary.to_string(index=False))
     print(f"\nDone in {time.perf_counter() - t0:.1f}s")
     return 0
 
