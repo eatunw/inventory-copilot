@@ -46,6 +46,10 @@ class ReplayMetrics:
     cap_bind_pct_smooth: float
     cap_bind_pct_intermittent: float
 
+    @property
+    def weeks_simulated(self) -> int:
+        return self.weeks_scored
+
     def to_dict(self) -> dict[str, object]:
         return {
             "policy": self.policy_name,
