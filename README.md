@@ -141,23 +141,34 @@ python scripts/evaluate_models.py --input data/raw/online_retail_II.xlsx
   - **Optional ML Engine:** Global LightGBM (`src/invcopilot/ml_model.py`), enabled only when a client's replay backtest demonstrates a measurable frontier lift over `MA13`.
   - **Experimental Module:** Empirical residual-quantile safety stock (`src/invcopilot/safety_stock.py`), retained for calibration research and client frontier audits.
 
-### Matched-Stock Frontier (`Seed 42`, Unified `ROP + 1w MA13` Deadband)
+### Warm-Up-Free Matched-Stock Frontier (`Open Weeks 7..45`, `Seed 42`, Unified `ROP + 1w MA13` Deadband)
+
+*First 6 open weeks excluded as warm-up so initial stock snapshots wash out (`39` scored open weeks).*
 
 | Policy | Knob | All-SKUs Stock (?) | All-SKUs Fill | All-SKUs Stockout (Smooth / Interm.) | All-SKUs PO Lines | Tier A Stock (?) | Tier A Fill |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| `naive_rop` | `5.0w_rop` | ?508,035 | 82.01% | 14.55% (8.34% / 23.75%) | 29,030 | ?290,051 | 88.81% |
-| `ma13_flat_buffer` | `+1.0w_buf` | ?502,700 | 83.12% | 13.81% (7.23% / 23.54%) | 29,319 | ?292,640 | 90.44% |
-| `copilot_v2_frozen` | `buf=0.70` | ?470,896 | 81.99% | 16.62% (8.06% / 29.29%) | 24,918 | ?292,896 | 89.87% |
-| `naive_rop` | `7.0w_rop` | ?703,649 | 86.65% | 10.72% (5.08% / 19.07%) | 28,862 | ?398,865 | 93.26% |
-| `ma13_flat_buffer` | `+3.0w_buf` | ?700,189 | 87.28% | 10.27% (4.47% / 18.85%) | 29,132 | ?402,513 | 94.11% |
-| `copilot_v2_frozen` | `buf=0.90` | ?756,143 | 87.13% | 13.97% (4.81% / 27.53%) | 24,399 | ?439,342 | 94.84% |
-| `ma13_flat_buffer` | `+4.0w_buf` | ?807,741 | 88.49% | 9.19% (3.76% / 17.23%) | 28,875 | ?463,401 | 95.08% |
-| `copilot_v2_frozen` | `buf=0.95` | ?854,503 | 87.86% | 13.69% (4.43% / 27.42%) | 24,279 | ?493,459 | 95.52% |
-| `oracle_perfect_fcst` | `buf=0.00` | ?319,490 | 90.26% | 13.08% (3.62% / 27.10%) | 28,160 | ?189,266 | 97.06% |
+| `naive_rop` | `4.0w_rop` | ?410,627 | 78.20% | 11.06% smooth / 26.64% interm. | 24,418 | ? | ? |
+| `ma13_flat_buffer` | `+0.0w_buf` | ?405,232 | 79.46% | 9.56% smooth / 26.47% interm. | 24,602 | ?229,351 | 86.97% |
+| `ma13_flat_buffer` | `+1.0w_buf` | ?503,005 | 83.60% | 6.23% smooth / 22.65% interm. | 24,913 | ?285,031 | 91.21% |
+| `copilot_v2_frozen` | `buf=0.70` | ?471,904 | 82.44% | 7.07% smooth / 28.91% interm. | 21,388 | ?287,379 | 90.67% |
+| `ma13_flat_buffer` | `+2.0w_buf` | ?607,285 | 86.25% | 4.31% smooth / 19.84% interm. | 24,534 | ?341,504 | 93.62% |
+| `copilot_v2_frozen` | `buf=0.80` | ?588,988 | 85.38% | 5.17% smooth / 27.78% interm. | 20,982 | ?347,456 | 93.55% |
+| `ma13_flat_buffer` | `+3.0w_buf` | ?715,997 | 88.13% | 3.13% smooth / 17.58% interm. | 24,205 | ?402,367 | 95.29% |
+| `copilot_v2_frozen` | `buf=0.90` | ?780,459 | 88.02% | 3.47% smooth / 27.00% interm. | 20,462 | ?444,362 | 96.14% |
+| `ma13_flat_buffer` | `+4.0w_buf` | ?831,796 | 89.45% | 2.32% smooth / 15.82% interm. | 23,768 | ?467,191 | 96.37% |
+| `copilot_v2_frozen` | `buf=0.95` | ?885,857 | 88.83% | 3.04% smooth / 26.87% interm. | 20,253 | ?501,418 | 96.90% |
+| `oracle_perfect_fcst` | `buf=0.00` | ?304,750 | 91.44% | 2.13% smooth / 26.57% interm. | 25,002 | ?174,511 | 98.63% |
 
-- **10-Seed Robustness (`Seeds 42..51`):** Policy ranking holds across all 10 synthetic ERP draws (`?0.35pp` fill rate range; e.g., `ma13 +3.0w` averages `87.42%` fill at `?699.6k` vs. `copilot buf=0.90` at `87.33%` fill at `?759.7k`).
-- **SKU-Half Stability (`Seed 42`):** Splitting SKUs 50/50 stratified by tier yields `88.16%` vs. `87.46%` fill (`0.70pp` spread) for `copilot` and `84.78%` vs. `84.27%` (`0.51pp` spread) for `ma13 +2.0w`.
-- **Deadband & Segment Ablation:** Adding the `ROP + 1w MA13` order-up-to deadband produces **18%?23% fewer, larger orders, with about 10% more stock** (`29,299` vs. `35,927` PO lines on `ma13 +2.0w`, stock `?599k` vs. `?540k`, fill `+1.03pp`). On smooth SKUs, `copilot` lowers stockouts (`4.81%` vs. `5.52%`), whereas on intermittent SKUs (`zero_week_share > 0.30`), `copilot`'s trailing-zero forecasts increase intermittent stockouts (`27.53%` vs. `20.91%`).
+- **Matched-Stock Percentage-Point Gaps (`Weeks 7..45`):**
+  - **Tier A (`n = 852`):** LightGBM (`copilot_v2_frozen`) sits **`-0.64pp` to `+0.53pp`** vs. interpolated `ma13_flat_buffer` (`96.90%` vs. `96.37%` at `~?501k`), while the perfect-foresight oracle sits **`+2.43pp` to `+7.47pp`** above `ma13_flat_buffer`.
+  - **All SKUs (`n = 4,700`):** `copilot_v2_frozen` sits **`-0.84pp` to `+0.16pp`** vs. interpolated `ma13_flat_buffer`, while the oracle sits **`+2.06pp` to `+9.18pp`** above `ma13_flat_buffer`.
+- **Intermittent-SKU Policy Comparison (`zero_week_share > 0.30`, `Weeks 7..45`, `Seed 42`):**
+  - `ma13_flat_buffer (+2.0w, standard)`: **86.25%** overall fill | **19.84%** intermittent stockout rate | `?235,240` intermittent stock | `12,335` intermittent PO lines.
+  - `ma13_flat_buffer (+2.0w, min_max_lumpy)`: **78.93%** overall fill (`-7.32pp`) | **32.28%** intermittent stockout rate | `?171,485` intermittent stock | `7,088` intermittent PO lines.
+  - `ma13_flat_buffer (+2.0w, no_reorder_flag)`: **68.13%** overall fill (`-18.12pp`) | **76.67%** intermittent stockout rate | `?128,740` intermittent stock | `0` intermittent PO lines (`48,091` dead-stock review flags).
+  - **Decision:** Keep `ma13_flat_buffer` (`standard`) as the default replenishment rule for intermittent SKUs (lowest intermittent stockout rate at `19.84%`), and expose `no_reorder_flag` strictly as an opt-in dead-stock liquidation toggle.
+- **10-Seed Robustness & SKU-Half Stability:** Across 10 synthetic ERP seeds (`42..51`), policy rankings hold within `?0.35pp` fill rate; stratified 50/50 SKU splits track within `0.51pp` (`ma13 +2.0w`) and `0.70pp` (`copilot buf=0.95`).
+- **Deadband Ablation:** Adding the unified `ROP + 1w MA13` order-up-to deadband yields **18%?23% fewer, larger orders, with about 10% more stock** (`29,299` vs. `35,927` PO lines across 45 open weeks on `ma13 +2.0w`, stock `?599k` vs. `?540k`, fill `+1.03pp`).
 
 ## Dataset Attribution & License
 
