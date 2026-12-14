@@ -4,6 +4,14 @@
 
 > **Data Disclosure:** Demand is real (UCI Online Retail II). Supplier terms, lead times, stock levels and costs are synthetic.
 
+### Executive Summary (What This Proved ? and What It Didn't)
+
+1. **Working-capital lever vs. forecast complexity:** Across 45 open weeks of real UCI Online Retail II demand (`4.34M` units, `4,700` SKUs) with seeded synthetic suppliers, a simple **`MA13` forecast + flat buffer + `ROP + 1w MA13` deadband** sits on the same fill-rate-versus-stock frontier (`83.1%?88.5%` fill at `?503k??808k` stock) as LightGBM + empirical quantile safety stock (`82.0%?87.9%` fill at `?471k??855k` stock), even on Tier A SKUs alone.
+2. **Where the copilot delivers operational value:** Fail-loud transaction validation, human-in-the-loop PO approval gating, immutable audit logging, and a unified `ROP + 1w MA13` order-up-to deadband that cuts PO line volume by **18%?23%** (fewer, larger orders, trading ~10% higher average stock for ~0.7?1.0pp higher fill).
+3. **Honest architecture decision:** `MA13 + buffer + deadband` is the default production engine; global LightGBM is optional (enabled only when a client's historical replay shows a frontier lift), and empirical quantile safety stock is marked experimental.
+
+![Fill Rate vs. Average Stock Value Frontier](assets/week3_frontier_chart.png)
+
 
 Weekly demand forecasting, reorder logic, and purchase order drafting for e-commerce and
 distribution brands. Week 1 delivers fail-loud transaction validation, a Postgres/Supabase demand
@@ -120,6 +128,36 @@ python scripts/evaluate_models.py --input data/raw/online_retail_II.xlsx
   - **2w£7w:** **90.1%–92.6%** coverage (`3.57w` to `10.74w` avg SS) — **FAIL** (undercoverage during summer-to-autumn demand ramp). Draft PO lines with `protection_weeks > 1` carry an explicit `UNVERIFIED_ABOVE_1W` warning.
 - **Equal-Average-Stock Benchmark (Client Pitch):** At identical average safety stock (`6.33w` pooled across `1w£7w`), empirical scaled quantiles deliver **+1.3 percentage points** higher coverage than the textbook parametric normal formula (`91.8%` vs. `90.5%`) on this retail dataset.
 - **Human-in-the-Loop PO Governance (`reorder.py`):** All generated purchase orders are marked `DRAFT_REQUIRES_HUMAN_APPROVAL`, round positive order quantities up to supplier `moq`, label Tier B orders `LOW_CONFIDENCE_MA4`, and manage Tier C via a deterministic min/max rule.
+
+## Week 3 Policy Replay & Dated Ship-Decision Amendment (2026-12-14)
+
+> **Data Disclosure:** Demand is real (UCI Online Retail II). Supplier terms, lead times, stock levels and costs are synthetic.
+
+### Dated Ship-Decision Amendment (2026-12-14)
+- **Original Week 1 Decision (Preserved):** Global `lgb_tweedie` passed all three origin-time Tier A forecast accuracy gates (`0.447` vs. `0.504` pooled 4-week WAPE, `-0.043` bias, `6/6` held-out origins beating `ma13`, `n = 863`).
+- **Amendment Triggered by End-to-End Policy Replay:** When evaluated on the business decision metric (**unit fill rate against average stock value** across 45 open weeks, `2011-01-03` to `2011-11-07`, `10` synthetic ERP seeds), LightGBM + segmented quantile safety stock sits within `?0.6pp` of `ma13_flat_buffer` on Tier A (`n = 852`) and `0.6?0.8pp` behind on the full catalog (`n = 4,700`). At high buffer settings (`buf=0.90?0.95`), the 6-week safety-stock cap binds on `44%?78%` of Tier A lines, causing the statistical rule to converge toward a multiple of `MA13`.
+- **Updated Production Default:**
+  - **Default Engine:** `MA13` demand rate + configurable buffer weeks + unified `ROP + 1w MA13` order-up-to deadband.
+  - **Optional ML Engine:** Global LightGBM (`src/invcopilot/ml_model.py`), enabled only when a client's replay backtest demonstrates a measurable frontier lift over `MA13`.
+  - **Experimental Module:** Empirical residual-quantile safety stock (`src/invcopilot/safety_stock.py`), retained for calibration research and client frontier audits.
+
+### Matched-Stock Frontier (`Seed 42`, Unified `ROP + 1w MA13` Deadband)
+
+| Policy | Knob | All-SKUs Stock (?) | All-SKUs Fill | All-SKUs Stockout (Smooth / Interm.) | All-SKUs PO Lines | Tier A Stock (?) | Tier A Fill |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `naive_rop` | `5.0w_rop` | ?508,035 | 82.01% | 14.55% (8.34% / 23.75%) | 29,030 | ?290,051 | 88.81% |
+| `ma13_flat_buffer` | `+1.0w_buf` | ?502,700 | 83.12% | 13.81% (7.23% / 23.54%) | 29,319 | ?292,640 | 90.44% |
+| `copilot_v2_frozen` | `buf=0.70` | ?470,896 | 81.99% | 16.62% (8.06% / 29.29%) | 24,918 | ?292,896 | 89.87% |
+| `naive_rop` | `7.0w_rop` | ?703,649 | 86.65% | 10.72% (5.08% / 19.07%) | 28,862 | ?398,865 | 93.26% |
+| `ma13_flat_buffer` | `+3.0w_buf` | ?700,189 | 87.28% | 10.27% (4.47% / 18.85%) | 29,132 | ?402,513 | 94.11% |
+| `copilot_v2_frozen` | `buf=0.90` | ?756,143 | 87.13% | 13.97% (4.81% / 27.53%) | 24,399 | ?439,342 | 94.84% |
+| `ma13_flat_buffer` | `+4.0w_buf` | ?807,741 | 88.49% | 9.19% (3.76% / 17.23%) | 28,875 | ?463,401 | 95.08% |
+| `copilot_v2_frozen` | `buf=0.95` | ?854,503 | 87.86% | 13.69% (4.43% / 27.42%) | 24,279 | ?493,459 | 95.52% |
+| `oracle_perfect_fcst` | `buf=0.00` | ?319,490 | 90.26% | 13.08% (3.62% / 27.10%) | 28,160 | ?189,266 | 97.06% |
+
+- **10-Seed Robustness (`Seeds 42..51`):** Policy ranking holds across all 10 synthetic ERP draws (`?0.35pp` fill rate range; e.g., `ma13 +3.0w` averages `87.42%` fill at `?699.6k` vs. `copilot buf=0.90` at `87.33%` fill at `?759.7k`).
+- **SKU-Half Stability (`Seed 42`):** Splitting SKUs 50/50 stratified by tier yields `88.16%` vs. `87.46%` fill (`0.70pp` spread) for `copilot` and `84.78%` vs. `84.27%` (`0.51pp` spread) for `ma13 +2.0w`.
+- **Deadband & Segment Ablation:** Adding the `ROP + 1w MA13` order-up-to deadband produces **18%?23% fewer, larger orders, with about 10% more stock** (`29,299` vs. `35,927` PO lines on `ma13 +2.0w`, stock `?599k` vs. `?540k`, fill `+1.03pp`). On smooth SKUs, `copilot` lowers stockouts (`4.81%` vs. `5.52%`), whereas on intermittent SKUs (`zero_week_share > 0.30`), `copilot`'s trailing-zero forecasts increase intermittent stockouts (`27.53%` vs. `20.91%`).
 
 ## Dataset Attribution & License
 
